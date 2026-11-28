@@ -469,3 +469,300 @@ def history_for(store_dir, league, home_name, away_name,
             "home": form(index, league, home_id, before_date),
             "away": form(index, league, away_id, before_date),
             "h2h": h2h}
+
+
+# ==================================================================
+# Player game logs (Build 61) — the player layer of the same
+# store. Records come from player_feed.py (ESPN athlete
+# gamelogs). Same discipline as the team store: monthly JSONL,
+# malformed lines skipped, first record wins, dedupe probed
+# only in the relevant month file. Layout:
+#     deep-history/players/YYYY-MM.jsonl  one record per
+#                                         player-game
+#     deep-history/players.json           athlete alias table:
+#                                         athlete_id ->
+#                                         {"league", "name",
+#                                          "team_id"}
+# Player record (player_feed.parse_gamelog's shape):
+#     {"date", "league", "espn_event_id", "athlete_id",
+#      "name", "opp_id", "opp_abbr", "home", "stats"}
+# `stats` values are the raw wire strings; _stat_num() is the
+# one numeric reader (plain numbers only — a composite like
+# "6-17" reads as None, never guessed).
+# ==================================================================
+
+PLAYERS_DIRNAME = "players"
+PLAYERS_FILENAME = "players.json"
+
+
+def _players_dir(store_dir):
+    return os.path.join(_deep_dir(store_dir), PLAYERS_DIRNAME)
+
+
+def _load_player_aliases(store_dir):
+    path = os.path.join(_deep_dir(store_dir), PLAYERS_FILENAME)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_player_aliases(store_dir, aliases):
+    d = _deep_dir(store_dir)
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, PLAYERS_FILENAME)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(aliases, fh, separators=(",", ":"), sort_keys=True)
+        fh.write("\n")
+
+
+def _read_player_month(path):
+    out = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and rec.get("athlete_id") \
+                        and rec.get("espn_event_id") \
+                        and rec.get("date"):
+                    out.append(rec)
+    except OSError:
+        pass
+    return out
+
+
+def _player_month_files(store_dir):
+    d = _players_dir(store_dir)
+    if not os.path.isdir(d):
+        return []
+    return sorted(os.path.join(d, f) for f in os.listdir(d)
+                  if f.endswith(".jsonl"))
+
+
+def record_player_logs(store_dir, records, team_ids=None):
+    """Append new player game-log records. Dedupe is by
+    (athlete_id, espn_event_id) WITHIN the record's own date
+    month file; the first record wins and is never rewritten.
+    players.json gains/refreshes an alias per recorded
+    athlete (`team_ids` optionally maps athlete_id -> the
+    team id discovery saw, for the alias entry). Returns
+    {"recorded": n, "duplicates": n}."""
+    by_month = {}
+    for rec in records or []:
+        if not rec or not rec.get("athlete_id") \
+                or not rec.get("espn_event_id") \
+                or not rec.get("date"):
+            continue
+        by_month.setdefault(_month_name(rec["date"]), []).append(rec)
+    recorded = duplicates = 0
+    aliases = None
+    for month, month_records in sorted(by_month.items()):
+        path = os.path.join(_players_dir(store_dir),
+                            month + ".jsonl")
+        seen = {(str(r.get("athlete_id")),
+                 str(r.get("espn_event_id")))
+                for r in _read_player_month(path)}
+        rows = []
+        for rec in month_records:
+            key = (str(rec["athlete_id"]),
+                   str(rec["espn_event_id"]))
+            if key in seen:
+                duplicates += 1
+                continue
+            seen.add(key)
+            rows.append(rec)
+            if aliases is None:
+                aliases = _load_player_aliases(store_dir)
+            aliases[str(rec["athlete_id"])] = {
+                "league": rec.get("league"),
+                "name": rec.get("name"),
+                "team_id": (team_ids or {}).get(
+                    str(rec["athlete_id"]))}
+            recorded += 1
+        if rows:
+            os.makedirs(_players_dir(store_dir), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as fh:
+                for rec in rows:
+                    fh.write(json.dumps(rec, separators=(",", ":")))
+                    fh.write("\n")
+    if aliases is not None:
+        _save_player_aliases(store_dir, aliases)
+    return {"recorded": recorded, "duplicates": duplicates}
+
+
+def load_player_logs(store_dir, league=None):
+    """Every player game-log record on file (one league, or
+    all), sorted by date. Malformed lines are skipped."""
+    out = []
+    for path in _player_month_files(store_dir):
+        for rec in _read_player_month(path):
+            if league is not None and rec.get("league") != league:
+                continue
+            out.append(rec)
+    out.sort(key=lambda r: (r.get("date") or "",
+                            str(r.get("athlete_id")),
+                            str(r.get("espn_event_id"))))
+    return out
+
+
+def player_coverage(store_dir):
+    """What the player archive holds: {league: {"records",
+    "players", "from", "to"}} plus a "total" entry."""
+    out = {}
+    total = {"records": 0, "players": 0, "from": None, "to": None}
+    players_seen = {}
+    for rec in load_player_logs(store_dir):
+        slot = out.setdefault(
+            rec.get("league"),
+            {"records": 0, "players": 0, "from": None, "to": None})
+        players_seen.setdefault(rec.get("league"), set()).add(
+            str(rec.get("athlete_id")))
+        for agg in (slot, total):
+            agg["records"] += 1
+            day = rec.get("date")
+            if day and (agg["from"] is None or day < agg["from"]):
+                agg["from"] = day
+            if day and (agg["to"] is None or day > agg["to"]):
+                agg["to"] = day
+    all_ids = set()
+    for league, ids in players_seen.items():
+        out[league]["players"] = len(ids)
+        all_ids |= ids
+    total["players"] = len(all_ids)
+    out["total"] = total
+    return out
+
+
+def build_player_index(records):
+    """{league: {athlete_id: [records, date-sorted]}} — the
+    lookup player_baseline() reads. PURE."""
+    index = {}
+    for rec in records or []:
+        league = index.setdefault(rec.get("league"), {})
+        league.setdefault(str(rec.get("athlete_id")), []).append(rec)
+    for league in index.values():
+        for games in league.values():
+            games.sort(key=lambda r: (r.get("date") or "",
+                                      str(r.get("espn_event_id"))))
+    return index
+
+
+def resolve_player(store_dir_or_aliases, league, player_name):
+    """Market (FanDuel) player name -> ESPN athlete id, or
+    None. Exact normalized display-name match first, then a
+    unique normalized containment (market "Last, First"
+    forms are reordered to "First Last" and retried). An
+    ambiguous or empty field returns None honestly."""
+    if isinstance(store_dir_or_aliases, dict):
+        aliases = store_dir_or_aliases
+    else:
+        aliases = _load_player_aliases(store_dir_or_aliases)
+    target = _norm(player_name)
+    if not target:
+        return None
+    if "," in str(player_name):
+        parts = [p.strip() for p in str(player_name).split(",", 1)]
+        if len(parts) == 2 and all(parts):
+            target = _norm(parts[1] + " " + parts[0])
+    entries = [(eid, e) for eid, e in (aliases or {}).items()
+               if isinstance(e, dict)
+               and e.get("league") == league]
+    exact = [eid for eid, e in entries
+             if _norm(e.get("name")) == target]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        return None
+    contains = [eid for eid, e in entries
+                if _norm(e.get("name"))
+                and (target in _norm(e.get("name"))
+                     or _norm(e.get("name")) in target)]
+    return contains[0] if len(contains) == 1 else None
+
+
+def _stat_num(value):
+    """One raw stat string -> float, or None. Plain numbers
+    only: composites ("6-17", "13/17") and clock strings
+    ("14:34") read as None — never guessed."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str):
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
+def _mean(values):
+    return round(sum(values) / len(values), 3) if values else None
+
+
+def player_baseline(index, league, athlete_id, stat,
+                    before_date, recent_n=10):
+    """Per-player baselines for one stat, computed from
+    games STRICTLY BEFORE before_date. PURE over the index.
+
+    Returns {"stat", "games", "season_mean",
+    "recent_mean", "recent_games", "home_mean",
+    "home_games", "away_mean", "away_games"} — season_* is
+    the mean over every game on file before the date,
+    recent_* over the last `recent_n`, home/away splits over
+    all games with a known venue. Games whose stat does not
+    read as a plain number are excluded from that stat's
+    means. None when the player has no usable games."""
+    before = _as_day(before_date)
+    games = [rec for rec in
+             ((index.get(league) or {}).get(str(athlete_id)) or [])
+             if (rec.get("date") or "") < before]
+    rows = []
+    for rec in games:
+        val = _stat_num((rec.get("stats") or {}).get(stat))
+        if val is not None:
+            rows.append((rec, val))
+    if not rows:
+        return None
+    recent = rows[-recent_n:] if recent_n else rows
+    home_vals = [v for rec, v in rows if rec.get("home") is True]
+    away_vals = [v for rec, v in rows if rec.get("home") is False]
+    return {"stat": stat,
+            "games": len(rows),
+            "season_mean": _mean([v for _, v in rows]),
+            "recent_mean": _mean([v for _, v in recent]),
+            "recent_games": len(recent),
+            "home_mean": _mean(home_vals),
+            "home_games": len(home_vals),
+            "away_mean": _mean(away_vals),
+            "away_games": len(away_vals)}
+
+
+def player_history_for(store_dir, league, player_name, stat,
+                       before_date, recent_n=10):
+    """The funnel the engine's player layer consumes: resolve
+    the market name against players.json, then the baseline
+    for `stat`, or None when the player does not resolve or
+    has no usable games. Returns the baseline dict plus
+    {"league", "athlete_id", "name"}."""
+    aliases = _load_player_aliases(store_dir)
+    athlete_id = resolve_player(aliases, league, player_name)
+    if athlete_id is None:
+        return None
+    index = build_player_index(load_player_logs(store_dir, league))
+    base = player_baseline(index, league, athlete_id, stat,
+                           before_date, recent_n=recent_n)
+    if base is None:
+        return None
+    entry = aliases.get(str(athlete_id)) or {}
+    base = dict(base)
+    base.update({"league": league,
+                 "athlete_id": str(athlete_id),
+                 "name": entry.get("name") or player_name})
+    return base
