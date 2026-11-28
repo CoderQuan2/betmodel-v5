@@ -10171,7 +10171,87 @@ def _grade_and_gate(mkt, p_model, p_final, p_pess, ctx):
     return grade, tags, verdict, verdict_reason, fails
 
 
-def _history_shift(history, side):
+def _history_shift_tuned(history, side, weights, cap):
+    """BUILD 61 lean consumption: the Build 60 lean with
+    per-league tuned weights, a tuned cap, and sample-size
+    shrinkage toward the baseline (no lean) — the semantics
+    of pricing_insights.shrunk_history_shift /
+    shrink_weights, composed with caller-supplied weights:
+    each qualifying component's effective weight is its
+    tuned weight times n/(n+6) (the shrinkage prior, in
+    games); the denominator stays the FLAT tuned weight sum
+    of the qualified components, so shrinkage only ever
+    pulls the shift toward 0, never past the flat shift;
+    the result is clamped to +/-cap (cap never above 3.0,
+    enforced by the caller and re-clamped here). Same
+    component deltas, same qualification gates and same
+    8-point scale as _history_shift. Returns
+    (shift_pts, provenance) on the same contract."""
+    home_form = history.get("home") or {}
+    away_form = history.get("away") or {}
+    h2h = history.get("h2h") or {}
+    w = {"form": 0.5, "venue": 0.3, "h2h": 0.2}
+    for k in w:
+        try:
+            if weights and weights.get(k) is not None:
+                w[k] = float(weights[k])
+        except (TypeError, ValueError):
+            pass
+    cap = 3.0 if cap is None else max(0.0, min(3.0, float(cap)))
+    comps = []
+    if home_form.get("played", 0) >= 3 \
+            and away_form.get("played", 0) >= 3 \
+            and home_form.get("win_pct") is not None \
+            and away_form.get("win_pct") is not None:
+        comps.append(("form", w["form"],
+                      home_form["win_pct"] - away_form["win_pct"],
+                      min(home_form.get("played", 0) or 0,
+                          away_form.get("played", 0) or 0)))
+    if home_form.get("home_played", 0) >= 3 \
+            and away_form.get("away_played", 0) >= 3:
+        comps.append(("venue", w["venue"],
+                      home_form["home_won"] / home_form["home_played"]
+                      - away_form["away_won"] / away_form["away_played"],
+                      min(home_form.get("home_played", 0) or 0,
+                          away_form.get("away_played", 0) or 0)))
+    if h2h.get("played", 0) >= 2:
+        comps.append(("h2h", w["h2h"],
+                      (h2h["a_won"] - h2h["b_won"]) / h2h["played"],
+                      h2h.get("played", 0) or 0))
+    if not comps:
+        return None, " | deep history: not enough settled " \
+                     "games to lean on (no shift)"
+    flat_den = sum(c[1] for c in comps)
+    if flat_den <= 0:
+        return None, " | deep history: not enough settled " \
+                     "games to lean on (no shift)"
+    flat = 8.0 * sum(c[1] * c[2] for c in comps) / flat_den
+    shrunk = 8.0 * sum(c[1] * (c[3] / (c[3] + 6.0)) * c[2]
+                       for c in comps) / flat_den
+    if abs(shrunk) > abs(flat):
+        shrunk = flat
+    shift_home = max(-cap, min(cap, shrunk))
+    shift_pts = -shift_home if side == "away" else shift_home
+    parts = []
+    names = {c[0] for c in comps}
+    if "form" in names or "venue" in names:
+        parts.append(f"home form {home_form.get('won')}-"
+                     f"{home_form.get('lost')} "
+                     f"(n={home_form.get('played')})")
+        parts.append(f"away form {away_form.get('won')}-"
+                     f"{away_form.get('lost')} "
+                     f"(n={away_form.get('played')})")
+    if "h2h" in names:
+        parts.append(f"meetings {h2h.get('played')} "
+                     f"(home won {h2h.get('a_won')})")
+    parts.append(f"shift {shift_pts:+.1f} pts")
+    parts.append("tuned weights "
+                 + "/".join(f"{c[0]} {c[1]:g}" for c in comps)
+                 + f", cap {cap:g}, shrunk by sample size")
+    return shift_pts, " | deep history: " + ", ".join(parts)
+
+
+def _history_shift(history, side, weights=None, cap=None):
     """Bounded deep-history lean for one straight market
     (Build 60). Consumes exactly the funnel dict
     deep_history.history_for returns: home/away form dicts
@@ -10193,6 +10273,12 @@ def _history_shift(history, side):
     nothing qualified — the caller then leaves p untouched
     but still stamps the note, so a supplied-but-thin history
     is never silent."""
+    if weights is not None:
+        # BUILD 61: a caller-supplied tuned weight set routes
+        # through the shrinkage composition; with no weights
+        # supplied (every pre-Build-61 caller) the flat
+        # Build 60 computation below runs byte-identically.
+        return _history_shift_tuned(history, side, weights, cap)
     home_form = history.get("home") or {}
     away_form = history.get("away") or {}
     h2h = history.get("h2h") or {}
@@ -10272,7 +10358,9 @@ def _straight(mkt, ctx, kind):
         # caller) this block never runs and the path is
         # byte-identical to before.
         shift_pts, provenance = _history_shift(
-            history, mkt.get("side", "home"))
+            history, mkt.get("side", "home"),
+            weights=mkt.get("_lean_weights"),
+            cap=mkt.get("_lean_cap"))
         info = dict(info)
         info["detail"] = info.get("detail", "") + provenance
         if shift_pts is not None:
