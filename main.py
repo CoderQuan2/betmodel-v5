@@ -1566,6 +1566,13 @@ def boot_report_lines(report: dict | None) -> list:
     lines.append(f"timezone database: "
                  f"{report.get('timezone_database')}")
     lines.append(f"storage: {report.get('storage_dir')}")
+    # BUILD 61 final wave (§1 gap fix): every storage path
+    # the report collects is printed, not just the root.
+    for key, label in (("history_store_dir", "history store"),
+                       ("verdict_ledger_dir", "verdict ledger"),
+                       ("deep_history_root", "deep history")):
+        if report.get(key):
+            lines.append(f"{label}: {report[key]}")
     lines.append(f"history store: "
                  f"{report.get('history_store_mechanism')}")
     return lines
@@ -5758,6 +5765,15 @@ def _depth_controls(mkt, verdict, rec, quotes_by_game,
         mkt, verdict, rec, quotes_by_game, lane_ctx=lane_ctx,
         edge_pts=edge_pts, bankroll=bankroll)
     controls = []
+    # BUILD 61 final wave (§5 gap fix): the one-line summary
+    # above the depth sections carries the uncertainty
+    # interval too — before, it lived only inside PRICE
+    # ANATOMY's lines.
+    _iv_sum = interval_text(verdict.get("interval"))
+    if _iv_sum:
+        controls.append(ft.Text(
+            f"Uncertainty: {_iv_sum}", size=11, color=DIM,
+            height=1.3))
     for title, lines in sections:
         body = [ft.Text(title, size=12, color=ACCENT,
                         weight=ft.FontWeight.BOLD)]
@@ -7209,6 +7225,15 @@ def main(page: ft.Page):
         _ui61 = load_ui_state()
         if _ui61.get("board_seg") in ("all", "finds"):
             state["board_seg"] = _ui61["board_seg"]
+        # BUILD 61 final wave (§8a gap fix): the sport view
+        # and Show filter restore too — they were persisted
+        # nowhere before, so a cold start always reset the
+        # board's filters to All/All.
+        if isinstance(_ui61.get("sport_view"), str) \
+                and _ui61["sport_view"]:
+            state["sport_view"] = _ui61["sport_view"]
+        if _ui61.get("show") in dict(SHOW_MODES):
+            state["show"] = _ui61["show"]
         for _k in _ui61.get("expanded") or []:
             if isinstance(_k, list):
                 _CARD_DETAILS_OPEN.add(tuple(_k))
@@ -7937,6 +7962,8 @@ def main(page: ft.Page):
             # state (segment + expanded cards) for cold start.
             save_ui_state({
                 "board_seg": state.get("board_seg"),
+                "sport_view": state.get("sport_view"),
+                "show": state.get("show"),
                 "expanded": [list(_k) for _k in
                              _CARD_DETAILS_OPEN]})
             ordered = []
