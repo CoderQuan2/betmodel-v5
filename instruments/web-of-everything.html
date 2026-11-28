@@ -556,7 +556,25 @@ function renderDetail(){
       <p>${esc(p.sport || "")} — first verdicted ${fmtD(Date.parse(p.first_at))}.
       The badge this pick wears is the verdict the app held at the time on the rail.</p>
       ${p.timeline.map(x => `<p>· ${fmtD(Date.parse(x.at))} — <b style="color:${x.layer === "BET NOW" ? "var(--green)" : "var(--red)"}">${esc(x.layer)}</b> (${esc(x.rung || "")})${x.p != null ? " · model " + Math.round(x.p * 100) + "%" : ""}${x.price != null ? " @ " + x.price : ""}</p>`).join("")}
-      ${p.outcome ? `<p class="evo" style="border-color:var(--gold)">Outcome: <b>${esc(p.outcome.toUpperCase())}</b> — settled ${fmtD(Date.parse(p.settled_at))}.</p>` : `<p>Outcome: still open in the ledger.</p>`}`;
+      ${p.outcome ? `<p class="evo" style="border-color:var(--gold)">Outcome: <b>${esc(p.outcome.toUpperCase())}</b> — settled ${fmtD(Date.parse(p.settled_at))}.</p>` : `<p>Outcome: still open in the ledger.</p>`}
+      <p><button type="button" id="show-on-board">Show on Board</button>
+      <span id="show-on-board-note" role="status"></span></p>`;
+    const sob = el.querySelector("#show-on-board");
+    if (sob) sob.addEventListener("click", () => {
+      const note = el.querySelector("#show-on-board-note");
+      const body = p.key ? {market_key: p.key}
+        : {fd_event_id: p.fd_event_id, fd_market_id: p.fd_market_id,
+           fd_selection_id: p.fd_selection_id, sport: p.sport,
+           home: p.home, away: p.away};
+      fetch("/api/selection", {method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(body)})
+        .then(r => { if (note) note.textContent = r.ok
+          ? " Sent — the app is jumping to this card on the Board."
+          : " The app did not accept that just now."; })
+        .catch(() => { if (note) note.textContent =
+          " Could not reach the app from here."; });
+    });
     return;
   }
   const c = byId[selected] || byId["praxis"];

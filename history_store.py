@@ -536,22 +536,63 @@ def shape_clv_surface(records):
 
 
 def shape_calibration_volume(records):
-    """G4 CALIBRATION VOLUME — the gate. PURE.
+    """G4 CALIBRATION VOLUME. PURE.
 
-    Pull records carry no outcomes, so no calibration
-    surface can be drawn from them — by law this shape
-    returns the UNBUILT-DATA gate naming the missing join
-    instead of a series. When a results join lands (settled
-    outcomes per market key riding the record), this is the
-    function that grows the real surface.
+    The realized side rides the record now: the app joins
+    settled outcomes onto record markets by key before
+    shaping (main's history_payload, BUILD 60). When at
+    least one market carries an outcome, this builds the
+    real surface — buckets of stated model p (the record
+    market's p) against realized win frequency over the
+    decisive outcomes (won/lost; push and void settle
+    without judging the call, so they are excluded from
+    the frequency and counted beside it). With no
+    outcome-carrying markets at all, the UNBUILT-DATA gate
+    below stands verbatim — predicted-vs-realized still
+    has no realized side to draw.
     """
-    return {"gate": "UNBUILT-DATA",
-            "missing": "settled outcomes joined per market "
-                       "key — a results join. The engine's "
-                       "scored lane records cover lanes, not "
-                       "every market; until outcomes join the "
-                       "pull record, predicted-vs-realized has "
-                       "no realized side to draw.",
+    decided = []
+    push = void = 0
+    for rec in records or []:
+        for e in rec.get("markets") or []:
+            oc = e.get("outcome")
+            if oc == "push":
+                push += 1
+            elif oc == "void":
+                void += 1
+            elif oc in ("won", "lost") \
+                    and e.get("p") is not None:
+                decided.append(e)
+    if not decided and not push and not void:
+        return {"gate": "UNBUILT-DATA",
+                "missing": "settled outcomes joined per market "
+                           "key — a results join. The engine's "
+                           "scored lane records cover lanes, not "
+                           "every market; until outcomes join the "
+                           "pull record, predicted-vs-realized has "
+                           "no realized side to draw.",
+                "records_seen": len(records or [])}
+    buckets = []
+    for i in range(10):
+        lo, hi = i / 10.0, (i + 1) / 10.0
+        cell = [e for e in decided
+                if lo <= e["p"] < hi or (i == 9 and e["p"] == 1.0)]
+        if not cell:
+            buckets.append({"lo": lo, "hi": hi, "n": 0,
+                            "mean_p": None, "realized": None})
+            continue
+        won = sum(1 for e in cell if e["outcome"] == "won")
+        buckets.append({
+            "lo": lo, "hi": hi, "n": len(cell),
+            "mean_p": round(sum(e["p"] for e in cell)
+                            / len(cell), 4),
+            "realized": round(won / len(cell), 4)})
+    return {"buckets": buckets,
+            "decided": len(decided),
+            "won": sum(1 for e in decided
+                       if e["outcome"] == "won"),
+            "push": push,
+            "void": void,
             "records_seen": len(records or [])}
 
 

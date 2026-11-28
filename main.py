@@ -170,7 +170,7 @@ import http.server
 import urllib.request
 from urllib.parse import parse_qs, urlparse
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if APP_DIR not in sys.path:
@@ -179,6 +179,8 @@ if APP_DIR not in sys.path:
 import betmodel5 as b5  # the engine — one script, imported, never copied
 import history_store  # the 3D pull-history recorder (bundled module)
 import verdict_ledger  # the verdict-and-outcome ledger (bundled, 13.4.0)
+import deep_history  # the settled-results archive (bundled, BUILD 60)
+import results_feed  # the ESPN settled-results feed (bundled, BUILD 60)
 import flet as ft
 
 # ------------------------------------------------------------------
@@ -1066,6 +1068,299 @@ _LEDGER_HEALTH = {"logged": 0, "last_stamp": None,
                   "last_error": None}
 
 
+def deep_history_root() -> str:
+    """The deep-history store's ROOT (deep_history appends
+    its own "deep-history" folder under it — the module's
+    convention, the same shape history_store_dir uses).
+    Every deep_history call in this file takes THIS root."""
+    return os.path.join(storage_dir(), f"{INTERNAL_ID}-deep")
+
+
+# The deep-history worker's health, on the recorder's law:
+# a failure lands here and NEVER in the pricing or pull
+# path; the Dev screen's coverage line names the state.
+_DEEP_HEALTH = {"recorded": 0, "settled": 0, "last_run": None,
+                "last_error": None}
+
+# Market sport -> deep-history league. The slate's sport
+# strings are the FanDuel page keys (nfl markets whose
+# teams are not NFL codes are re-stamped ncaaf by the menu
+# parser), and the six covered leagues map identity-wise.
+_DEEP_SPORT_LEAGUES = {"nba": "nba", "nfl": "nfl",
+                       "mlb": "mlb", "nhl": "nhl",
+                       "ncaaf": "ncaaf", "ncaab": "ncaab"}
+
+
+def deep_history_line() -> str:
+    """The Dev screen's deep-history line, in plain words:
+    how many settled games are on file and how far back
+    they reach — or that nothing is on file yet."""
+    try:
+        cov = deep_history.coverage(deep_history_root())
+    except Exception:
+        cov = {}
+    total = cov.get("total") or {}
+    games = total.get("games") or 0
+    if not games:
+        return "Deep history: nothing on file yet."
+    return (f"Deep history: {games} settled games on file "
+            f"(back to {(total.get('from') or '')[:7]})")
+
+
+def seed_deep_history_if_empty() -> dict:
+    """First-run seeding: when the on-device deep-history
+    store is empty and the bundled seed (data/deep-history/,
+    built by tools/seed_deep_history.py) rides this edition,
+    copy its monthly files + teams.json into the store.
+    Called ONLY from the __main__ entry block — never from
+    main()/_boot_worker — so harness drives of main() stay
+    deterministic with whatever store the harness points at.
+    Returns {"seeded": n_files} for the caller's log line."""
+    out = {"seeded": 0}
+    try:
+        root = deep_history_root()
+        cov = deep_history.coverage(root)
+        if (cov.get("total") or {}).get("games"):
+            return out
+        src = os.path.join(BUNDLED_DATA_DIR,
+                           deep_history.DEEP_DIRNAME)
+        if not os.path.isdir(src):
+            return out
+        names = [f for f in sorted(os.listdir(src))
+                 if f.endswith(".jsonl")]
+        if not names:
+            return out
+        dst = os.path.join(root, deep_history.DEEP_DIRNAME)
+        os.makedirs(dst, exist_ok=True)
+        import shutil
+        for name in names + [deep_history.TEAMS_FILENAME]:
+            s = os.path.join(src, name)
+            if os.path.isfile(s):
+                shutil.copyfile(s, os.path.join(dst, name))
+                out["seeded"] += 1
+    except Exception as exc:
+        _DEEP_HEALTH["last_error"] = (
+            f"seed: {type(exc).__name__}: {exc}")
+    return out
+
+
+def _deep_session_data():
+    """The pricing session's deep-history context, loaded
+    ONCE per session: every settled result on file, the
+    team index built over them, and the alias table — or
+    None when the store is empty (enrichment is then a
+    no-op by construction). Team resolution is memoized
+    per session: a slate prices thousands of markets but
+    only dozens of distinct teams."""
+    try:
+        root = deep_history_root()
+        results = deep_history.load_results(root)
+        if not results:
+            return None
+        return {"index": deep_history.build_index(results),
+                "aliases": deep_history._load_aliases(root),
+                "resolve_memo": {}}
+    except Exception as exc:
+        _DEEP_HEALTH["last_error"] = (
+            f"load: {type(exc).__name__}: {exc}")
+        return None
+
+
+def _deep_resolve(data, league, name):
+    memo = data["resolve_memo"]
+    key = (league, name)
+    if key not in memo:
+        memo[key] = deep_history.resolve_team(
+            data["aliases"], league, name)
+    return memo[key]
+
+
+def _deep_history_for(data, mkt, slate):
+    """The engine's deep-history funnel dict for one
+    market, composed from the session's index (never a
+    per-call disk reload), or None when the market is out
+    of scope or its teams do not resolve. Mirrors
+    deep_history.history_for's shape exactly: home/away
+    are the teams the slate calls home/away, h2h's a-side
+    is the home team, and empty samples ride as None."""
+    if not data:
+        return None
+    league = _DEEP_SPORT_LEAGUES.get(mkt.get("sport"))
+    if league is None or mkt.get("player"):
+        return None
+    home = team_name(mkt, "home")
+    away = team_name(mkt, "away")
+    if not home or not away or home == "?" or away == "?":
+        return None
+    home_id = _deep_resolve(data, league, home)
+    away_id = _deep_resolve(data, league, away)
+    if home_id is None or away_id is None:
+        return None
+    dt = _market_dt(mkt)
+    if dt is not None:
+        before = dt.astimezone(
+            history_store.DETROIT).date().isoformat()
+    else:
+        before = None
+        raw = (slate or {}).get("pulled_at")
+        if raw:
+            try:
+                before = datetime.fromisoformat(
+                    str(raw).replace("Z", "+00:00")).astimezone(
+                    history_store.DETROIT).date().isoformat()
+            except ValueError:
+                before = None
+        if before is None:
+            before = datetime.now(
+                history_store.DETROIT).date().isoformat()
+    index = data["index"]
+    h2h = deep_history.head_to_head(index, league, home_id,
+                                    away_id, before)
+    if not h2h["played"]:
+        h2h = None
+    return {"league": league, "home_id": home_id,
+            "away_id": away_id,
+            "home": deep_history.form(index, league, home_id,
+                                      before),
+            "away": deep_history.form(index, league, away_id,
+                                      before),
+            "h2h": h2h}
+
+
+def _ledger_team_name(entry, side):
+    """A folded ledger entry's team name for resolution:
+    NFL entries carry team codes (the slate's convention),
+    restored to full names from the engine's code table —
+    the same restoration team_name() does for markets."""
+    raw = entry.get(side)
+    if entry.get("sport") == "nfl":
+        return _NFL_FULL_NAMES.get(raw, raw)
+    return raw
+
+
+def _deep_outcome(entry, game, home_id, away_id):
+    """One folded ledger entry's outcome against one
+    settled deep-history game, or None when the market kind
+    is out of scope or its line is missing. Only moneyline,
+    spread and totals settle here. The spread's line
+    belongs to its side (the slate's convention: each
+    side's market carries that side's own handicap)."""
+    kind = entry.get("market")
+    side = entry.get("side")
+    hs = game.get("home_score")
+    as_ = game.get("away_score")
+    if hs is None or as_ is None:
+        return None
+    if kind == "totals":
+        line = entry.get("line")
+        if line is None or side not in ("over", "under"):
+            return None
+        combined = hs + as_
+        if combined == line:
+            return "push"
+        over_won = combined > line
+        return "won" if over_won == (side == "over") else "lost"
+    if side not in ("home", "away"):
+        return None
+    side_id = home_id if side == "home" else away_id
+    if str(game.get("home_id")) == str(side_id):
+        side_score, other_score = hs, as_
+    elif str(game.get("away_id")) == str(side_id):
+        side_score, other_score = as_, hs
+    else:
+        return None
+    if kind == "moneyline":
+        if side_score == other_score:
+            return "push"
+        return "won" if side_score > other_score else "lost"
+    if kind == "spread":
+        line = entry.get("line")
+        if line is None:
+            return None
+        adjusted = side_score + line
+        if adjusted == other_score:
+            return "push"
+        return "won" if adjusted > other_score else "lost"
+    return None
+
+
+def settle_ledger_from_deep_history() -> dict:
+    """Settle the verdict ledger's open bets from the
+    deep-history archive: each folded entry with no outcome
+    and an event time is matched to the settled game played
+    on its event date between its two teams, and its
+    outcome computed for the market kinds _deep_outcome
+    covers. Everything else stays open — nothing is
+    guessed. Counts land in _DEEP_HEALTH; a failure lands
+    there too and never reaches a caller as an exception."""
+    out = {"settled": 0, "duplicates": 0, "unknown": 0}
+    try:
+        root = deep_history_root()
+        results = deep_history.load_results(root)
+        if not results:
+            return out
+        aliases = deep_history._load_aliases(root)
+        by_date = {}
+        for rec in results:
+            by_date.setdefault(
+                (rec.get("league"), rec.get("date")),
+                []).append(rec)
+        fold = verdict_ledger.read_ledger(verdict_ledger_dir())
+        settle = []
+        for key, entry in fold.items():
+            if entry.get("outcome") is not None:
+                continue
+            league = _DEEP_SPORT_LEAGUES.get(entry.get("sport"))
+            if league is None:
+                continue
+            if entry.get("market") not in (
+                    "moneyline", "spread", "totals"):
+                continue
+            raw_time = entry.get("event_time")
+            if not raw_time:
+                continue
+            try:
+                dt = datetime.fromisoformat(
+                    str(raw_time).replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            day = dt.astimezone(
+                history_store.DETROIT).date().isoformat()
+            home_id = deep_history.resolve_team(
+                aliases, league, _ledger_team_name(entry, "home"))
+            away_id = deep_history.resolve_team(
+                aliases, league, _ledger_team_name(entry, "away"))
+            if home_id is None or away_id is None:
+                continue
+            game = None
+            for rec in by_date.get((league, day), []):
+                if {str(rec.get("home_id")),
+                        str(rec.get("away_id"))} == \
+                        {str(home_id), str(away_id)}:
+                    game = rec
+                    break
+            if game is None:
+                continue
+            outcome = _deep_outcome(entry, game, home_id,
+                                    away_id)
+            if outcome is not None:
+                settle.append({"key": key, "outcome": outcome})
+        if settle:
+            res = verdict_ledger.settle_outcomes(
+                verdict_ledger_dir(), settle,
+                settled_at=datetime.now(
+                    history_store.DETROIT).isoformat(
+                    timespec="seconds"))
+            out.update(res)
+            _DEEP_HEALTH["settled"] += res.get("settled", 0)
+    except Exception as exc:
+        _DEEP_HEALTH["last_error"] = (
+            f"settle: {type(exc).__name__}: {exc}")
+    return out
+
+
 # The slate the instrument server's /api/slate.json serves —
 # updated at every save_snapshot moment (and once at boot from
 # the restored snapshot), so the API always describes the
@@ -1651,6 +1946,28 @@ def history_payload(window, graph, event_id=None) -> dict:
     win = history_store.load_window(
         history_store_dir(), window,
         datetime.now(history_store.DETROIT))
+    if graph == "g4":
+        # BUILD 60 (5c): the calibration volume's realized
+        # side exists now — join the verdict ledger's
+        # outcomes onto the window's record markets BEFORE
+        # shaping, by contract key. Records without a
+        # settled outcome ride unchanged, and the shape
+        # keeps its UNBUILT-DATA gate when no outcome is
+        # present at all.
+        try:
+            fold = verdict_ledger.read_ledger(
+                verdict_ledger_dir())
+            outcomes = {k: e.get("outcome")
+                        for k, e in fold.items()
+                        if e.get("outcome") is not None}
+            if outcomes:
+                for rec in win["records"]:
+                    for m in rec.get("markets") or []:
+                        oc = outcomes.get(m.get("key"))
+                        if oc is not None:
+                            m["outcome"] = oc
+        except Exception:
+            pass
     return {"window": win["window"],
             "grain": win["grain"],
             "from": win["from"],
@@ -1673,6 +1990,61 @@ def verdict_web_payload() -> dict:
     payload["generated_at"] = datetime.now(
         history_store.DETROIT).isoformat()
     return payload
+
+
+# ------------------------------------------------------------------
+# BUILD 60 (Item 5): the selection side door. An instrument
+# page (the Web of Everything) POSTs a market selection to
+# /api/selection; the app polls for it here and, on a hit,
+# jumps the Board to that exact card. One pending slot: a
+# selection is consumed by the poller exactly once and is
+# never replayed. The hook follows the bind_card_hooks
+# precedent — main() binds the app's resolver; unbound
+# (headless), a selection is still consumed and dropped.
+
+_PENDING_SELECTION = {"sel": None}
+_SELECTION_LOCK = threading.Lock()
+_SELECTION_HOOK = {"fn": None}
+_SELECTION_POLLER = {"started": False}
+
+
+def bind_selection_hook(fn) -> None:
+    """main() binds the app's selection resolver here."""
+    _SELECTION_HOOK["fn"] = fn
+
+
+def _take_pending_selection():
+    with _SELECTION_LOCK:
+        sel = _PENDING_SELECTION["sel"]
+        _PENDING_SELECTION["sel"] = None
+        return sel
+
+
+def _selection_poller():
+    """Daemon: ~1/second, take the pending selection (if
+    any) and hand it to the bound hook. Every failure is
+    swallowed — the poller must never take the app down,
+    and in a harness process it simply idles (no server
+    posts ever arrive there)."""
+    while True:
+        try:
+            sel = _take_pending_selection()
+            if sel is not None:
+                hook = _SELECTION_HOOK.get("fn")
+                if hook is not None:
+                    hook(sel)
+        except Exception:
+            pass
+        time.sleep(1)
+
+
+def _start_selection_poller() -> None:
+    with _SELECTION_LOCK:
+        if _SELECTION_POLLER["started"]:
+            return
+        _SELECTION_POLLER["started"] = True
+    threading.Thread(target=_selection_poller,
+                     daemon=True).start()
 
 
 class _InstrumentHandler(http.server.SimpleHTTPRequestHandler):
@@ -1742,6 +2114,33 @@ class _InstrumentHandler(http.server.SimpleHTTPRequestHandler):
                                   "detail": parsed.path})
             return
         super().do_GET()
+
+    def do_POST(self):
+        # BUILD 60 (Item 5): the selection side door's other
+        # half — POST /api/selection parks one market
+        # selection for the app poller. Errors answer in the
+        # same named-JSON shape as do_GET's.
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/selection":
+            try:
+                length = int(
+                    self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) \
+                    if length > 0 else b""
+                sel = json.loads(raw.decode("utf-8")) \
+                    if raw else {}
+                if not isinstance(sel, dict):
+                    raise ValueError(
+                        "selection must be a JSON object")
+                with _SELECTION_LOCK:
+                    _PENDING_SELECTION["sel"] = sel
+                self._send_json(200, {"ok": True})
+            except Exception as e:  # named, never a traceback
+                self._send_json(400, {
+                    "error": "bad_selection", "detail": str(e)})
+            return
+        self._send_json(404, {"error": "unknown_api_path",
+                              "detail": parsed.path})
 STOCKS_SAMPLE_NOTE = (
     "One sample — 6 names, 44 sessions, chosen from a 42-name "
     "universe. Patterns and J are observations about this sample, "
@@ -1757,6 +2156,11 @@ def ensure_instrument_server() -> int | None:
     moment) the loopback server for instruments/ and return its
     port; None when the folder is absent (single-file editions)
     or no port in 8791–8800 binds."""
+    # BUILD 60: the selection poller rides the server's
+    # lifecycle — started here (once), daemon, hook unset by
+    # default, exceptions swallowed; harmless in a harness
+    # process, where no selection is ever posted.
+    _start_selection_poller()
     with _instrument_lock:
         if _instrument_server["httpd"] is not None:
             # v12.30: a cached server whose socket no longer
@@ -2650,9 +3054,14 @@ def _pricing_session(markets: list, slate: dict,
            "source": slate.get("source"),
            "verified": slate.get("verified", True)}
     return {"markets": list(markets), "ctx": ctx,
+            "slate": slate,
             "fit_stamp": _fit_files_stamp(),
             "context_key": _verdict_context_key(slate),
             "card": b5.load_scorecard(),
+            # BUILD 60 deep history: the settled-results
+            # index, loaded ONCE for the whole session (None
+            # when the store is empty — enrichment off).
+            "deep": _deep_session_data(),
             "previous_cache": previous_cache or {},
             "verdicts": [None] * len(markets),
             "cache": {}, "next": 0}
@@ -2671,11 +3080,26 @@ def _price_session_slice(session: dict,
         len(markets), start + count)
     for i in range(start, end):
         mkt = markets[i]
-        key = _market_fingerprint(mkt, session["fit_stamp"],
+        # BUILD 60 deep-history enrichment: for a covered
+        # league's team market (never a player prop), price
+        # an enriched COPY carrying the matchup's settled
+        # form / head-to-head — the slate's own market dict
+        # is never mutated. The fingerprint below hashes the
+        # copy actually priced, so an enriched verdict can
+        # never be served from a cache keyed on the bare
+        # market (or the reverse).
+        mkt_run = mkt
+        if session.get("deep"):
+            hist = _deep_history_for(session["deep"], mkt,
+                                     session.get("slate"))
+            if hist is not None:
+                mkt_run = dict(mkt)
+                mkt_run["history"] = hist
+        key = _market_fingerprint(mkt_run, session["fit_stamp"],
                                   session["context_key"])
         v = session["previous_cache"].get(key)
         if v is None:
-            v = b5.run_checker(mkt, session["ctx"])
+            v = b5.run_checker(mkt_run, session["ctx"])
             if v["state"] == "PRICED" and v["p"] is not None:
                 lane = b5._lane_for(mkt)
                 v["cal_tag"] = b5.calibration_tag(
@@ -3486,26 +3910,45 @@ _CARD_FONT_FALLBACKS = {
 _FONT_CACHE = {}
 _CARD_ACTION_LABELS = ("COPY LABEL", "SLIP", "COLLAPSE")
 _ACTION_BAR_PX = 84     # the expanded action bar's height, px
-_CARD_HOOKS = {"refresh": None, "slip": None, "open_url": None}
+_CARD_HOOKS = {"refresh": None, "slip": None, "open_url": None,
+               "add_leg": None, "is_leg": None}
+# BUILD 60 (Item 3): the controls-depth mode — an expanded
+# card renders its FACE ONLY as a bitmap and carries its
+# depth as REAL controls beneath it (_depth_controls), so
+# the depth text is selectable, the buttons are buttons,
+# and a card tap gains a true add-to-slip path. True is
+# the shipped setting; False restores the drawn-depth
+# expansion (depth + action bar inside the PNG) untouched.
+DEPTH_CONTROLS = True
 _RENDER_STAMPS = {}     # per-card "card rendered" stamp, cached
                         # so a card's provenance line — and its
                         # PNG bytes — are stable across draws
 
 
-def bind_card_hooks(refresh=None, slip=None, open_url=None):
+def bind_card_hooks(refresh=None, slip=None, open_url=None,
+                    add_leg=None, is_leg=None):
     """main() binds the app's own navigation here (the
     bind_clipboard pattern): refresh re-shows the current
     view (a card tap toggles expansion by re-rendering
     through the normal path); slip opens the Slip view,
     whose Protected Slip panel is the app's slip surface;
     open_url hands a URL to the app's UrlLauncher service
-    (the BET NOW box's FanDuel QuickSlip link rides it)."""
+    (the BET NOW box's FanDuel QuickSlip link rides it).
+    BUILD 60: add_leg / is_leg are the controls-depth
+    mode's tap-to-slip pair — add_leg(mkt, verdict) puts
+    the market on the parlay slip under on_add_leg's exact
+    guards; is_leg(mkt) reports whether it is already
+    there, so the button can say so."""
     if refresh is not None:
         _CARD_HOOKS["refresh"] = refresh
     if slip is not None:
         _CARD_HOOKS["slip"] = slip
     if open_url is not None:
         _CARD_HOOKS["open_url"] = open_url
+    if add_leg is not None:
+        _CARD_HOOKS["add_leg"] = add_leg
+    if is_leg is not None:
+        _CARD_HOOKS["is_leg"] = is_leg
 
 
 def _card_key(mkt):
@@ -4415,11 +4858,20 @@ def _card_control(mkt, verdict, rec, quotes_by_game,
     the Protected Slip (which lives on the Slip view and
     builds itself there — the zone routes through the app's
     own navigation, the same path the bottom nav takes);
-    the depth tiles' open state, now the COLLAPSE zone."""
+    the depth tiles' open state, now the COLLAPSE zone.
+
+    BUILD 60 controls mode (DEPTH_CONTROLS): an expanded
+    card's bitmap is the FACE ONLY — the exact collapsed
+    draw, so its height and tap math are the collapsed
+    card's — and build_card_safe mounts the real depth
+    controls (_depth_controls) directly beneath it. A tap
+    on the face collapses; there is no action-bar zone at
+    all in this mode (bar_top stays None, so the zone
+    branch below can never fire on the shorter PNG)."""
     key = _card_key(mkt)
     name = bet_name(mkt, verdict)
     expanded = key in _CARD_DETAILS_OPEN
-    if expanded:
+    if expanded and not DEPTH_CONTROLS:
         png, height_px = _card_png_expanded(
             mkt, verdict, rec, quotes_by_game, rank=rank,
             edge_pts=edge_pts, lane_ctx=lane_ctx, design=design,
@@ -4432,7 +4884,7 @@ def _card_control(mkt, verdict, rec, quotes_by_game,
         height_px = _CARD_H
     height_dp = height_px / 3
     bar_top_dp = (height_px - 24 - _ACTION_BAR_PX) / 3 \
-        if expanded else None
+        if expanded and not DEPTH_CONTROLS else None
 
     def _on_tap(e, _key=key, _expanded=expanded,
                 _bar_top=bar_top_dp,
@@ -4464,6 +4916,74 @@ def _card_control(mkt, verdict, rec, quotes_by_game,
         on_tap=_on_tap)
 
 
+def _depth_controls(mkt, verdict, rec, quotes_by_game,
+                    rank=None, edge_pts=None, lane_ctx=None,
+                    design="C", bankroll=None):
+    """BUILD 60 (Item 3): an expanded card's depth as REAL
+    controls, mounted directly beneath the card bitmap by
+    build_card_safe in controls mode. The content is
+    _depth_sections' own data — the same (title, lines) the
+    drawn expansion prints, nothing re-derived: each
+    section is a bold title + its lines as small Text
+    controls inside a bordered container. Below the
+    sections, a real action row: Copy label (the existing
+    _copy_label path), Add to slip — the app's first true
+    ADD path, riding the add_leg card hook under
+    on_add_leg's exact guards — or, when the market is
+    already a parlay leg, "On the slip", which opens the
+    slip instead; Open slip (the slip navigation hook);
+    Collapse (drop the key + refresh)."""
+    key = _card_key(mkt)
+    name = bet_name(mkt, verdict)
+    sections = _depth_sections(
+        mkt, verdict, rec, quotes_by_game, lane_ctx=lane_ctx,
+        edge_pts=edge_pts, bankroll=bankroll)
+    controls = []
+    for title, lines in sections:
+        body = [ft.Text(title, size=12, color=ACCENT,
+                        weight=ft.FontWeight.BOLD)]
+        for ln in lines:
+            body.append(ft.Text(ln, size=11, color=DIM,
+                                height=1.3))
+        controls.append(ft.Container(
+            width=_CARD_DP_W, border=_border_all(1, BORDER),
+            border_radius=8, padding=10,
+            content=ft.Column(spacing=3, tight=True,
+                              controls=body)))
+
+    def _collapse(_e):
+        _CARD_DETAILS_OPEN.discard(key)
+        hook = _CARD_HOOKS.get("refresh")
+        if hook is not None:
+            hook()
+
+    def _open_slip(_e):
+        hook = _CARD_HOOKS.get("slip")
+        if hook is not None:
+            hook()
+
+    is_leg_hook = _CARD_HOOKS.get("is_leg")
+    on_slip = bool(is_leg_hook is not None
+                   and is_leg_hook(mkt))
+    if on_slip:
+        slip_btn = secondary_button("On the slip", _open_slip)
+    else:
+        def _add(_e, _mkt=mkt, _verdict=verdict):
+            hook = _CARD_HOOKS.get("add_leg")
+            if hook is not None:
+                hook(_mkt, _verdict)
+        slip_btn = secondary_button("Add to slip", _add)
+    controls.append(ft.Row(
+        spacing=6, wrap=True, controls=[
+            secondary_button(
+                "Copy label",
+                lambda e: _copy_label(e, name["slip_label"])),
+            slip_btn,
+            secondary_button("Open slip", _open_slip),
+            tertiary_button("Collapse", _collapse)]))
+    return ft.Column(spacing=6, tight=True, controls=controls)
+
+
 def build_card_safe(mkt: dict, verdict: dict, rec: dict,
                     quotes_by_game: dict, **kw):
     """The render loops' only door to a card (armor kept
@@ -4493,11 +5013,34 @@ def build_card_safe(mkt: dict, verdict: dict, rec: dict,
             f"{label} — image renderer unavailable "
             f"(Pillow missing)", size=12, color=WARN)
     try:
-        return _card_control(
+        card = _card_control(
             mkt, verdict, rec, quotes_by_game,
             rank=kw.get("rank"), edge_pts=kw.get("edge_pts"),
             lane_ctx=kw.get("lane_ctx"), design=design,
             bankroll=kw.get("bankroll"))
+        if DEPTH_CONTROLS \
+                and _card_key(mkt) in _CARD_DETAILS_OPEN:
+            # BUILD 60 controls mode: the face bitmap rides
+            # on top, the real depth controls directly
+            # beneath it — one column per expanded card, in
+            # every render loop that comes through this door
+            # (Board, Finds, the Parse match card). A failure
+            # in the controls column degrades to the bare
+            # card, never to the fallback drawing.
+            try:
+                return ft.Column(
+                    spacing=6, tight=True, controls=[
+                        card,
+                        _depth_controls(
+                            mkt, verdict, rec, quotes_by_game,
+                            rank=kw.get("rank"),
+                            edge_pts=kw.get("edge_pts"),
+                            lane_ctx=kw.get("lane_ctx"),
+                            design=design,
+                            bankroll=kw.get("bankroll"))])
+            except Exception:
+                return card
+        return card
     except Exception as err:
         try:
             return ft.Image(
@@ -4685,7 +5228,9 @@ def _tap_chips(items, on_tap):
 def build_xii_charts(entries: list, zoom: float = 1.0,
                      on_tap=None, on_zoom=None,
                      detail: str = "", on_point=None,
-                     highlight: str = "") -> list:
+                     highlight: str = "",
+                     history_points=None,
+                     history_window=None) -> list:
     """The Scare Charts section controls for one pull's entries.
     Empty pull -> one honest line; a pull with no priced markets
     still draws PRICED vs UNPRICED and prints the empty state
@@ -4799,8 +5344,10 @@ def build_xii_charts(entries: list, zoom: float = 1.0,
                            size=12, color=DIM))
     # (d) edge landscape — the correlation surface: every priced
     # market as a point in model x implied space (see below)
-    out += build_edge_landscape(entries, zoom=zoom,
-                                on_tap=on_tap, on_point=on_point)
+    out += build_edge_landscape(
+        entries, zoom=zoom, on_tap=on_tap, on_point=on_point,
+        history_points=history_points,
+        history_window=history_window)
     return out
 
 
@@ -5104,7 +5651,8 @@ def edge_landscape_data(entries, cap=EDGE_LANDSCAPE_CAP) -> dict:
 
 
 def build_edge_landscape(entries, zoom: float = 1.0, on_tap=None,
-                         on_point=None) -> list:
+                         on_point=None, history_points=None,
+                         history_window=None) -> list:
     """The Edge Landscape: one point per priced market, x =
     the market's implied probability, y = the model's. Points
     above the dotted diagonal are where the model sees more
@@ -5121,7 +5669,7 @@ def build_edge_landscape(entries, zoom: float = 1.0, on_tap=None,
                    "for its market.", size=11, color=DIM,
                    height=1.3)]
     data = edge_landscape_data(entries)
-    if not data["points"]:
+    if not data["points"] and not history_points:
         out.append(ft.Text("No priced markets on this pull — "
                            "no landscape to draw.", size=12,
                            color=DIM))
@@ -5136,6 +5684,24 @@ def build_edge_landscape(entries, zoom: float = 1.0, on_tap=None,
         dots.append(ft.Container(
             width=3, height=3, bgcolor=FAINT, border_radius=1.5,
             left=x * W - 1, top=(1 - x) * H - 1))
+    # BUILD 60 (Item 5): pull-history points — a visually
+    # distinct set (small, faint, hollow-toned) behind the
+    # current pull's points, present only when the panel's
+    # TIME control is on month/season. Their taps carry
+    # history=True: the detail names the recorded facts and
+    # plainly says the point is from pull history — there
+    # is no board jump for a stale point.
+    for p in history_points or []:
+        dots.append(ft.Container(
+            width=5, height=5, border_radius=2.5,
+            bgcolor=FAINT, opacity=0.55,
+            tooltip=p["label"],
+            left=p["implied"] / 100 * W - 2.5,
+            top=(1 - p["model"] / 100) * H - 2.5,
+            on_click=(lambda e, pt=p: on_point(pt))
+            if on_point is not None else
+            (lambda e, d=p["detail"]: on_tap(d))
+            if on_tap is not None else None))
     for p in data["points"]:
         size = 8 + min(6.0, abs(p["edge"]))
         color = EDGE_POS if p["edge"] > 0.5 else EDGE_NEG \
@@ -5161,6 +5727,12 @@ def build_edge_landscape(entries, zoom: float = 1.0, on_tap=None,
             f"{data['total']} priced markets (on-device budget "
             f"— the Board carries them all).", size=10,
             color=FAINT, height=1.3))
+    if history_window in ("month", "season"):
+        # the honest on-panel label for the history set
+        out.append(ft.Text(
+            f"Pull history ({history_window}): "
+            f"{len(history_points or [])} priced markets",
+            size=10, color=FAINT, height=1.3))
     if on_point is not None or on_tap is not None:
         out.append(ft.Row(spacing=6, wrap=True, controls=[
             ft.TextButton(
@@ -5765,6 +6337,11 @@ def main(page: ft.Page):
              # — segment, zoom and detail all survive pulls.
              "panel_segment": "charts", "panel_time": "live",
              "chart_highlight": "",
+             # BUILD 60: a card key a cross-navigation (panel
+             # point / 3D selection) wants expanded on the
+             # next board render — consumed exactly once by
+             # render_cards.
+             "pending_expand": None,
              "chart_board": None, "league_filter": None,
              "nav_return": None, "viewer_kind": None,
              "viewer_zoom": 1.0, "viewer_detail": "",
@@ -6408,6 +6985,12 @@ def main(page: ft.Page):
         # same patch a beat later) is retired with it.
         with _UPDATE_LOCK:
             rec = state["slate"]
+            # BUILD 60: a pending exact jump (panel point /
+            # 3D selection) expands its card on this render —
+            # consumed once, never replayed by later renders.
+            _pend = state.pop("pending_expand", None)
+            if _pend is not None:
+                _CARD_DETAILS_OPEN.add(_pend)
             _sync_sport_view_dd()
             if not rec:
                 def _reset_empty():
@@ -7027,6 +7610,70 @@ def main(page: ft.Page):
                     page.update()
             except Exception:
                 pass
+        # BUILD 60: pricing is complete — hand the deep
+        # history its incremental update on its own thread.
+        # The worker no-ops entirely on an empty store, so
+        # harness drives (which run this worker inline) stay
+        # deterministic and offline.
+        try:
+            page.run_thread(_deep_update_worker)
+        except Exception:
+            pass
+
+    def _deep_update_worker():
+        # BUILD 60 (Item 4): the incremental deep-history
+        # update + ledger settling, once per app run, after
+        # boot pricing. Empty store -> total no-op (no
+        # network, harness-safe). Otherwise each league
+        # re-fetches from its last covered date through
+        # today (Detroit), capped at 21 days per league; a
+        # failed day is recorded and skipped, never fatal.
+        # The haul records into the store, then the ledger
+        # settles from the refreshed archive. Every failure
+        # lands in _DEEP_HEALTH and never breaks the app.
+        if state.get("deep_worker_done"):
+            return
+        state["deep_worker_done"] = True
+        try:
+            root = deep_history_root()
+            cov = deep_history.coverage(root)
+            if not (cov.get("total") or {}).get("games"):
+                return
+            today = datetime.now(
+                history_store.DETROIT).date()
+            floor = today - timedelta(days=21)
+            haul = []
+            for league in sorted(results_feed.LEAGUES):
+                last = (cov.get(league) or {}).get("to")
+                start = today
+                if last:
+                    try:
+                        start = date.fromisoformat(last)
+                    except ValueError:
+                        start = today
+                if start < floor:
+                    start = floor
+                day = start
+                while day <= today:
+                    try:
+                        haul.extend(results_feed.fetch_day(
+                            league, day))
+                    except results_feed.ResultsFeedError \
+                            as exc:
+                        _DEEP_HEALTH["last_error"] = (
+                            f"fetch {league} {day}: {exc}")
+                    day += timedelta(days=1)
+            if haul:
+                res = deep_history.record_results(root, haul)
+                _DEEP_HEALTH["recorded"] += res.get(
+                    "recorded", 0)
+            _DEEP_HEALTH["last_run"] = datetime.now(
+                history_store.DETROIT).isoformat(
+                timespec="seconds")
+            settle_ledger_from_deep_history()
+        except Exception as exc:
+            _DEEP_HEALTH["last_error"] = (
+                f"update: {type(exc).__name__}: {exc}")
 
     def on_price(_e):
         # Price Slate is a user-initiated pull action — it arms
@@ -8874,6 +9521,8 @@ def main(page: ft.Page):
                             _pack_stamp_line()),
                     _kv_row("Pricing data",
                             _fit_stamp_line()),
+                    _kv_row("Deep history",
+                            deep_history_line()),
                     _kv_row("Instruments",
                             _instruments_line())]))
             credit = ft.Container(
@@ -8926,10 +9575,90 @@ def main(page: ft.Page):
         except Exception:
             pass
 
+    def _card_add_leg(mkt, verdict):
+        # BUILD 60 (Item 3): the controls column's Add to
+        # slip — on_add_leg's exact guards, applied to the
+        # card's own (market, verdict): at most 4 legs, and
+        # no duplicate by object identity (the render loops'
+        # market IS the slate object, so identity is the
+        # same test on_add_leg makes). A duplicate or a full
+        # slip is a silent no-op here — the button's own
+        # state ("On the slip") is the feedback. On a
+        # successful add: badge refresh + re-render, so the
+        # button flips to "On the slip".
+        with _UPDATE_LOCK:
+            if len(state["parlay_legs"]) >= 4:
+                return
+            if any(m is mkt for m, _v in state["parlay_legs"]):
+                return
+            state["parlay_legs"].append((mkt, verdict))
+            refresh_slip_badge()
+            show(state["view"])
+
     bind_card_hooks(
         refresh=lambda: show(state["view"]),
         slip=lambda: show("slip"),
-        open_url=_open_card_url)
+        open_url=_open_card_url,
+        add_leg=_card_add_leg,
+        is_leg=lambda mkt: any(
+            m is mkt for m, _v in state["parlay_legs"]))
+
+    def _selection_from_3d(sel):
+        # BUILD 60 (Item 5): a market selection posted by an
+        # instrument page (the Web of Everything's Show on
+        # Board) lands here via the selection poller.
+        # Resolution order against the CURRENT slate: the
+        # contract market key first, then the FanDuel id
+        # triple, then sport + home + away. On a hit the
+        # board shows the card, expanded; on a miss the
+        # board's status line says so in plain words.
+        with _UPDATE_LOCK:
+            mkts = (state["slate"] or {}).get("markets", [])
+            hit = None
+            mk = sel.get("market_key")
+            if mk:
+                hit = next(
+                    (m for m in mkts
+                     if history_store.market_key(m) == mk),
+                    None)
+            if hit is None \
+                    and sel.get("fd_event_id") is not None \
+                    and sel.get("fd_market_id") is not None \
+                    and sel.get("fd_selection_id") is not None:
+                hit = next(
+                    (m for m in mkts
+                     if str(m.get("fd_event_id"))
+                     == str(sel["fd_event_id"])
+                     and str(m.get("fd_market_id"))
+                     == str(sel["fd_market_id"])
+                     and str(m.get("fd_selection_id"))
+                     == str(sel["fd_selection_id"])), None)
+            if hit is None and sel.get("home") \
+                    and sel.get("away"):
+                hit = next(
+                    (m for m in mkts
+                     if m.get("home") == sel["home"]
+                     and m.get("away") == sel["away"]
+                     and (not sel.get("sport")
+                          or m.get("sport") == sel["sport"])),
+                    None)
+            if hit is None:
+                status.value = ("That market is not on the "
+                                "current board.")
+                page.update()
+                return
+            if hit.get("sport"):
+                state["sport_view"] = hit["sport"]
+            state["league_filter"] = None
+            state["search"] = ""
+            search_field.value = ""
+            state["card_limit"] = 100000
+            state["pending_expand"] = _card_key(hit)
+            state["board_seg"] = "all"
+            board_seg_ctrl.selected = ["all"]
+            show("board")
+
+    bind_selection_hook(_selection_from_3d)
     stage_status = ft.Text("", size=12, color=DIM)
 
     def on_open_instrument(inst):
@@ -9557,11 +10286,65 @@ def main(page: ft.Page):
         pulled = rec.get("pulled_at") or "no pull yet"
         return f"Pull: {pulled} · {text}"
 
+    def _panel_history_points():
+        """BUILD 60 (Item 5): pull-history points for the
+        native landscape when the panel's TIME control is
+        on month/season — every priced market in the
+        window's recorded pulls, as (implied from price,
+        model p) points carrying their recorded facts. Live
+        keeps today's behavior only: no history points.
+        Capped at the 400 most recent for the on-device
+        budget; the panel label counts what is plotted."""
+        window = state.get("panel_time") or "live"
+        if window not in ("month", "season"):
+            return []
+        try:
+            win = history_store.load_window(
+                history_store_dir(), window,
+                datetime.now(history_store.DETROIT))
+        except Exception:
+            return []
+        pts = []
+        for rec in win["records"]:
+            day = (rec.get("pulled_at") or "")[:10]
+            for e in rec.get("markets") or []:
+                p = e.get("p")
+                price = e.get("price")
+                if p is None or price is None:
+                    continue
+                implied = b5.implied_prob(price)
+                if implied is None:
+                    continue
+                edge = e.get("edge_pts")
+                if edge is None:
+                    edge = (p - implied) * 100
+                label = (f"{e.get('sport')} {e.get('market')} "
+                         f"{e.get('side')}")
+                pts.append({
+                    "key": e.get("key"), "label": label,
+                    "sport": e.get("sport"), "home": None,
+                    "away": None, "model": p * 100,
+                    "implied": implied * 100, "edge": edge,
+                    "grade": e.get("grade"), "history": True,
+                    "detail": (
+                        f"From pull history — {label} · "
+                        f"pulled {day} · model {p * 100:.1f}% "
+                        f"at {int(price):+d} (implied "
+                        f"{implied * 100:.1f}%) · edge "
+                        f"{edge:+.1f} pts. This point is from "
+                        f"an earlier pull, so there is no "
+                        f"board jump for it.")})
+        return pts[-400:]
+
     def _chart_point(point):
         # a tapped landscape point / pairs chip: the detail line
-        # names the market, and the pending Board jump is armed
+        # names the market, and the pending Board jump is armed.
+        # BUILD 60: a pull-history point sets the detail with
+        # its recorded facts only — chart_board stays empty,
+        # so no "Show on Board" is offered for a stale point.
         state["chart_detail"] = point["detail"]
-        state["chart_board"] = point
+        state["chart_board"] = None if point.get("history") \
+            else point
         render_stage()
 
     def _card_chart(mkt):
@@ -9621,6 +10404,19 @@ def main(page: ft.Page):
         state["nav_return"] = {"view": "stage",
                                "segment": "charts"}
         state["league_filter"] = None
+        # BUILD 60: the exact jump — the point's chart key
+        # resolves to the exact market on the current slate,
+        # and the board render expands that card (the
+        # pending-expand key, consumed once by render_cards).
+        _hit = None
+        if point.get("key"):
+            _hit = next(
+                (m for m in (state["slate"] or {}).get(
+                    "markets", [])
+                 if chart_market_key(m) == point["key"]), None)
+        if _hit is not None:
+            state["pending_expand"] = _card_key(_hit)
+            state["card_limit"] = 100000
         q = " ".join(x for x in (point.get("home"),
                                  point.get("away")) if x)
         state["search"] = q
@@ -9629,7 +10425,10 @@ def main(page: ft.Page):
         # sport (the dropdown replaced the per-sport switches).
         if point.get("sport"):
             state["sport_view"] = point.get("sport")
-        state["card_limit"] = CARD_PAGE
+        if _hit is None:
+            # no exact market resolved — the search jump
+            # behaves exactly as before, page cap included
+            state["card_limit"] = CARD_PAGE
         state["board_seg"] = "all"
         board_seg_ctrl.selected = ["all"]
         state["chart_board"] = None
@@ -9686,11 +10485,16 @@ def main(page: ft.Page):
         if kind == "landscape":
             return build_edge_landscape(
                 entries, zoom=state["viewer_zoom"],
-                on_tap=_viewer_tap)
+                on_tap=_viewer_tap,
+                history_points=_panel_history_points(),
+                history_window=state.get("panel_time")
+                or "live")
         return build_xii_charts(
             entries, zoom=state["viewer_zoom"], on_tap=_viewer_tap,
             detail=state["viewer_detail"],
-            highlight=state["chart_highlight"])
+            highlight=state["chart_highlight"],
+            history_points=_panel_history_points(),
+            history_window=state.get("panel_time") or "live")
 
     def _refresh_viewer():
         with _UPDATE_LOCK:
@@ -9752,7 +10556,10 @@ def main(page: ft.Page):
                 entries, zoom=state["chart_zoom"], on_tap=_chart_tap,
                 on_zoom=_chart_zoom, detail=state["chart_detail"],
                 on_point=_chart_point,
-                highlight=state["chart_highlight"])
+                highlight=state["chart_highlight"],
+                history_points=_panel_history_points(),
+                history_window=state.get("panel_time")
+                or "live")
             if state.get("chart_board"):
                 p = state["chart_board"]
                 col.controls.append(ft.Row(
@@ -10379,4 +11186,9 @@ def main(page: ft.Page):
 
 if __name__ == "__main__":
     AUTO_PULL_ENABLED = True
+    # BUILD 60: first-run deep-history seeding lives ONLY
+    # here — the real entry, before the app starts — so
+    # harness drives of main() stay deterministic with an
+    # empty store.
+    seed_deep_history_if_empty()
     ft.run(main)
