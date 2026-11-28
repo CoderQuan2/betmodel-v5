@@ -1160,6 +1160,12 @@ def repoint_engine_storage() -> None:
     try:
         data = os.path.join(base, f"{INTERNAL_ID}-engine-data")
         os.makedirs(os.path.join(data, "cache"), exist_ok=True)
+        # BUILD 60: capture the engine's ORIGINAL data root
+        # before it is overwritten — the *_PATH sweep below
+        # repoints every engine path that still lives under
+        # it, including the lane fits the explicit list used
+        # to miss.
+        old_data = b5.DATA
         b5.DATA = data
         b5.RESULTS = data
         b5.CACHE = os.path.join(data, "cache")
@@ -1178,6 +1184,34 @@ def repoint_engine_storage() -> None:
         b5.SOCCER_FIT_PATH = os.path.join(data, "v5-soccer.json")
         b5.SOCCER_LEAGUES_PATH = os.path.join(
             data, "v5-soccer-leagues.json")
+        # BUILD 60 sweep: every remaining module attribute
+        # whose name ends in "_PATH" and whose value still
+        # points under the original import-time data root is
+        # repointed to the same relative spot under the new
+        # data dir. This catches the lane fit paths the
+        # explicit list above never named (the WNBA,
+        # EuroLeague, EuroCup, Greece A1, German BBL,
+        # Spanish ACB, Turkish BSL, Italian Serie A, China
+        # CBA, Israel BSL, Brazil NBB, Argentina LNB, Polish
+        # PLK and British SLB basketball lanes, the hockey
+        # lanes, and any lane added later). A path whose
+        # relative form escapes the root ("..") is left
+        # exactly as it was. RESULTS and CACHE keep the
+        # handling above — they are not *_PATH globals.
+        if isinstance(old_data, str) and old_data:
+            for _attr, _val in list(vars(b5).items()):
+                if not _attr.endswith("_PATH"):
+                    continue
+                if not isinstance(_val, str):
+                    continue
+                try:
+                    _rel = os.path.relpath(_val, old_data)
+                except Exception:
+                    continue
+                if _rel == ".." or _rel.startswith(
+                        ".." + os.sep):
+                    continue
+                setattr(b5, _attr, os.path.join(data, _rel))
     except Exception:
         pass  # the shell must never die over storage bookkeeping
 
@@ -1249,6 +1283,23 @@ def seed_evidence_pack() -> dict:
             bundled_at is not None and bundled_at > device_at)
         pack_files = set(pack.get("engine_data_files") or [])
         pack_files.add("lab_export.json")
+        # BUILD 60: the pack owns every bundled league fit
+        # and core engine file whether or not the export's
+        # list names it — all the v5-*.json files, the
+        # scorecard, the phi registry, the NFL pricing file
+        # and the games pools travel with the pack as one
+        # unit, so a fresher pack refreshes the fits the
+        # engine actually reads (several lane fits were
+        # missing from the export's own list and could go
+        # stale on device while the pack claimed success).
+        pack_files.update(
+            fn for fn in os.listdir(src)
+            if fn.startswith("v5-") and fn.endswith(".json"))
+        pack_files.update((
+            "scorecard.json", "v5-phi.json",
+            "nfl-week6-pricing.json", "cfb_games_2026.json",
+            "nhl_games_2026-27.json", "ratings_cfb.json",
+            "ratings_nhl.json"))
         copied = 0
         for fn in sorted(os.listdir(src)):
             sp = os.path.join(src, fn)
@@ -1301,6 +1352,43 @@ def seed_evidence_pack() -> dict:
 
 
 PACK_STATUS = seed_evidence_pack()
+
+
+def fit_inventory() -> dict:
+    """BUILD 60 boot fit report: which of the bundled league
+    pricing files the engine can actually read on this
+    device. "Expected" is every v5-*.json file bundled with
+    the app; a file counts as present when it exists at the
+    path the engine will read — the *_PATH global that names
+    it when one does, else the engine's data dir. Anything
+    missing stays honestly missing here and is named on the
+    board and in the Dev screen, so a league that cannot
+    price on this device is never a silent surprise."""
+    expected = []
+    try:
+        expected = sorted(
+            fn for fn in os.listdir(BUNDLED_DATA_DIR)
+            if fn.startswith("v5-") and fn.endswith(".json")
+            and os.path.isfile(
+                os.path.join(BUNDLED_DATA_DIR, fn)))
+    except Exception:
+        expected = []
+    by_base = {}
+    for _attr, _val in vars(b5).items():
+        if _attr.endswith("_PATH") and isinstance(_val, str):
+            by_base.setdefault(os.path.basename(_val), _val)
+    present, missing = [], []
+    for fn in expected:
+        path = by_base.get(fn) or os.path.join(b5.DATA, fn)
+        if os.path.isfile(path):
+            present.append(fn)
+        else:
+            missing.append(fn)
+    return {"expected": expected, "present": present,
+            "missing": missing}
+
+
+FIT_STATUS = fit_inventory()
 
 
 def load_lab_pack() -> dict | None:
@@ -1783,6 +1871,18 @@ def _sport_entry(sport, page, pulled_at):
     return entry, slate
 
 
+def _distinct_events(markets):
+    """Every distinct event on a market list, as
+    (event_id, market_time) pairs, soonest first — the
+    uncapped selection pool the harvest picks from."""
+    seen = {}
+    for m in markets:
+        eid = m.get("fd_event_id")
+        if eid is not None and eid not in seen:
+            seen[eid] = m.get("market_time") or "9999"
+    return sorted(seen.items(), key=lambda kv: kv[1])
+
+
 def _soonest_events(markets):
     """The soonest EVENT_MENU_CAP distinct events on a market
     list, as (event_id, market_time) pairs, soonest first —
@@ -1790,16 +1890,10 @@ def _soonest_events(markets):
     full-pull harvest, the background scoped-pull harvest, and
     the scoped pull's menus_pending marker, so all three name
     exactly the same games."""
-    seen = {}
-    for m in markets:
-        eid = m.get("fd_event_id")
-        if eid is not None and eid not in seen:
-            seen[eid] = m.get("market_time") or "9999"
-    return sorted(seen.items(),
-                  key=lambda kv: kv[1])[:EVENT_MENU_CAP]
+    return _distinct_events(markets)[:EVENT_MENU_CAP]
 
 
-def _fetch_event_menus(markets, pulled_at):
+def _fetch_event_menus(markets, pulled_at, preferred_ids=None):
     """The per-game full-menu harvest over one market list:
     the soonest EVENT_MENU_CAP games, fetched in parallel,
     each stamped with the pull's time; a failed event stamps
@@ -1808,8 +1902,33 @@ def _fetch_event_menus(markets, pulled_at):
     BACKGROUND harvest (over one sport's games, after the pull
     itself has landed). The harvest is an inventory (every
     market name on every tab) — Pricing still rides the slate
-    + checkers."""
-    soonest = _soonest_events(markets)
+    + checkers.
+
+    BUILD 60 visible-games harvest: when `preferred_ids`
+    names games (the ones the board actually showed the
+    user, in the order it showed them), those games are
+    harvested FIRST — up to the same cap — and any room left
+    fills soonest-first exactly as before. Preferred ids
+    that are not on this market list are ignored."""
+    all_events = _distinct_events(markets)
+    soonest = all_events[:EVENT_MENU_CAP]
+    if preferred_ids:
+        by_id = {str(eid): (eid, t) for eid, t in all_events}
+        picked, seen_ids = [], set()
+        for pid in preferred_ids:
+            key = str(pid)
+            if key in seen_ids or key not in by_id:
+                continue
+            seen_ids.add(key)
+            picked.append(by_id[key])
+            if len(picked) >= EVENT_MENU_CAP:
+                break
+        if picked:
+            picked_ids = {str(eid) for eid, _t in picked}
+            soonest = (picked + [
+                item for item in all_events
+                if str(item[0]) not in picked_ids
+            ])[:EVENT_MENU_CAP]
 
     def _fetch_one(item):
         eid, _t = item
@@ -1830,7 +1949,7 @@ def _fetch_event_menus(markets, pulled_at):
     return menus
 
 
-def pull_menu() -> dict:
+def pull_menu(preferred_ids=None) -> dict:
     ts = datetime.now().astimezone()
     rec = {"pulled_at": ts.isoformat(timespec="seconds"),
            "source": MENU_SOURCE, "verified": False,
@@ -1876,7 +1995,8 @@ def pull_menu() -> dict:
     rec["event_menus"] = {}
     try:
         rec["event_menus"] = _fetch_event_menus(
-            markets, rec["pulled_at"])
+            markets, rec["pulled_at"],
+            preferred_ids=preferred_ids)
     except Exception as e:
         rec["event_menus_error"] = f"{type(e).__name__}: {e}"
     return rec
@@ -2477,38 +2597,122 @@ def _market_fingerprint(mkt: dict, fit_stamp: str,
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-def _price_markets_cached(markets: list, slate: dict,
-                          previous_cache: dict | None):
-    """(verdicts, current_cache) for `markets`, reusing exact
-    verdict objects for unchanged fingerprints and applying the
-    engine's run_slate central stamping to newly checked markets.
-    The returned cache contains only this slate's entries."""
+# BUILD 60 progressive pricing: the pricing pass is a
+# SESSION. The expensive context (fit stamp, slate context,
+# scorecard) is computed once, then markets are priced in
+# slices, so the boot can publish the first slice with
+# honest placeholders for the rest and keep pricing behind
+# a board that is already on screen. A full pass through
+# the session is exactly the old _price_markets_cached.
+PRICING_CHUNK = 48
+UNPRICED_PENDING_NOTE = (
+    "Pricing in the background — this market has not been "
+    "priced yet.")
+
+
+def _unpriced_placeholder(mkt: dict) -> dict:
+    """An ordinary UNPRICED verdict dict for a market the
+    pricing pass has not reached yet — the same keys a
+    genuinely unpriced market's verdict carries (built by
+    the engine's own verdict assembly), with the note
+    naming why: it has not been priced YET. It is a display
+    placeholder only; it never enters the verdict cache,
+    and no recording path ever sees one (ensure_verdicts
+    finishes the pass synchronously first)."""
+    try:
+        v = b5._verdict(mkt, "UNPRICED",
+                        note=UNPRICED_PENDING_NOTE)
+        if v.get("verdict") is None:
+            v["verdict"] = b5.DO_NOT_BET
+            v["verdict_reason"] = (
+                "UNPRICED: no probability the system can "
+                "defend")
+        return v
+    except Exception:
+        return {"market": mkt.get("market"),
+                "sport": mkt.get("sport"), "desc": "",
+                "state": "UNPRICED", "p": None, "grade": None,
+                "verdict": "DO NOT BET",
+                "verdict_reason": (
+                    "UNPRICED: no probability the system can "
+                    "defend"),
+                "note": UNPRICED_PENDING_NOTE, "detail": "",
+                "metal": None, "cal_tag": None,
+                "stance": None}
+
+
+def _pricing_session(markets: list, slate: dict,
+                     previous_cache: dict | None) -> dict:
+    """Open a pricing session over `markets`: the fit stamp,
+    the slate context and the scorecard are computed ONCE
+    here; slices priced through the session share them."""
     ctx = {"pulled_at": slate.get("pulled_at"),
            "source": slate.get("source"),
            "verified": slate.get("verified", True)}
-    fit_stamp = _fit_files_stamp()
-    context_key = _verdict_context_key(slate)
-    card = b5.load_scorecard()
-    previous_cache = previous_cache or {}
-    verdicts = []
-    current_cache = {}
-    for mkt in markets:
-        key = _market_fingerprint(mkt, fit_stamp, context_key)
-        v = previous_cache.get(key)
+    return {"markets": list(markets), "ctx": ctx,
+            "fit_stamp": _fit_files_stamp(),
+            "context_key": _verdict_context_key(slate),
+            "card": b5.load_scorecard(),
+            "previous_cache": previous_cache or {},
+            "verdicts": [None] * len(markets),
+            "cache": {}, "next": 0}
+
+
+def _price_session_slice(session: dict,
+                         count: int | None = None) -> bool:
+    """Price the next `count` markets of the session (all
+    remaining when count is None), reusing exact verdict
+    objects for unchanged fingerprints and applying the
+    engine's run_slate central stamping to newly checked
+    markets. Returns True when the pass is complete."""
+    markets = session["markets"]
+    start = session["next"]
+    end = len(markets) if count is None else min(
+        len(markets), start + count)
+    for i in range(start, end):
+        mkt = markets[i]
+        key = _market_fingerprint(mkt, session["fit_stamp"],
+                                  session["context_key"])
+        v = session["previous_cache"].get(key)
         if v is None:
-            v = b5.run_checker(mkt, ctx)
+            v = b5.run_checker(mkt, session["ctx"])
             if v["state"] == "PRICED" and v["p"] is not None:
                 lane = b5._lane_for(mkt)
-                v["cal_tag"] = b5.calibration_tag(lane, card)
+                v["cal_tag"] = b5.calibration_tag(
+                    lane, session["card"])
                 if mkt.get("price") is not None:
                     v["stance"] = b5.bet_stance(
                         v["p"],
                         (v["p"] - b5.implied_prob(mkt["price"]))
                         * 100,
                         mkt["price"])
-        current_cache[key] = v
-        verdicts.append(v)
-    return verdicts, current_cache
+        session["cache"][key] = v
+        session["verdicts"][i] = v
+    session["next"] = end
+    return end >= len(markets)
+
+
+def _session_verdicts(session: dict) -> list:
+    """The session's verdict list as consumers may see it
+    mid-pass: priced markets carry their real verdicts;
+    markets not yet reached carry an UNPRICED placeholder.
+    Once the pass completes this is the real list itself."""
+    if session["next"] >= len(session["markets"]):
+        return list(session["verdicts"])
+    return [v if v is not None else _unpriced_placeholder(m)
+            for m, v in zip(session["markets"],
+                            session["verdicts"])]
+
+
+def _price_markets_cached(markets: list, slate: dict,
+                          previous_cache: dict | None):
+    """(verdicts, current_cache) for `markets`, reusing exact
+    verdict objects for unchanged fingerprints and applying the
+    engine's run_slate central stamping to newly checked markets.
+    The returned cache contains only this slate's entries."""
+    session = _pricing_session(markets, slate, previous_cache)
+    _price_session_slice(session)
+    return list(session["verdicts"]), session["cache"]
 
 
 # ------------------------------------------------------------------
@@ -5518,8 +5722,23 @@ def main(page: ft.Page):
     # so every handler below can fire them from the first tap.
     register_sounds(page)
 
-    state = {"slate": load_snapshot(), "verdicts": None,
+    # BUILD 60: the slate starts as None — the last-pull
+    # snapshot is parsed by the boot worker, past first
+    # paint, not during construction. The tiny settings
+    # reads below (chosen sport, stocks snapshot, holdings)
+    # stay synchronous: they are small settings files, not
+    # the last-pull document.
+    state = {"slate": None, "verdicts": None,
              "verdict_cache": {},
+             # BUILD 60 progressive pricing: whether the
+             # current verdicts are a complete pass, the
+             # open pricing session behind them, the boot
+             # guard that lets the board render a partial
+             # pass, and the games the board actually showed
+             # (the menu harvest's first picks).
+             "pricing_complete": False,
+             "_pricing_session": None, "_boot_pricing": False,
+             "visible_event_ids": [],
              "sort": "verdict", "card_limit": CARD_PAGE, "search": "",
              # v12.4 board filters: two dropdown values, no
              # switches. Startup is the clean state — sport
@@ -5559,7 +5778,9 @@ def main(page: ft.Page):
              "stocks_expiry": None, "stocks_busy": False,
              "stocks_note": "",
              "holdings": load_holdings()}
-    _CURRENT_SLATE["rec"] = state["slate"]
+    # _CURRENT_SLATE["rec"] stays None until the boot worker
+    # loads the snapshot — the instrument server serves no
+    # slate before the app itself has one.
     stamp_text, degraded = stamp_of(state["slate"])
     stamp_ctrl = ft.Text(f"Menu: {stamp_text}", size=12,
                          color=WARN if degraded else DIM,
@@ -5723,12 +5944,41 @@ def main(page: ft.Page):
         rec = state["slate"]
         if not rec:
             return None
-        if state["verdicts"] is None:
-            verdicts, cache = _price_markets_cached(
-                rec.get("markets", []), rec,
-                state.get("verdict_cache"))
-            state["verdicts"] = verdicts
-            state["verdict_cache"] = cache
+        if state["verdicts"] is not None:
+            if state.get("pricing_complete", True):
+                return state["verdicts"]
+            if state.get("_boot_pricing"):
+                # The boot's progressive pass is mid-flight
+                # and the BOARD is rendering: it may show
+                # the priced head + placeholders. Recording,
+                # panel and ledger paths never run under
+                # this guard — and the moment it lifts, the
+                # branch below finishes the pass before
+                # anything is handed out.
+                return state["verdicts"]
+            # BUILD 60: verdicts exist but the pass is
+            # incomplete (placeholders present) — finish
+            # pricing synchronously before returning, so no
+            # recording / panel / ledger path ever sees a
+            # partial slate.
+            session = state.get("_pricing_session")
+            markets = rec.get("markets", [])
+            if session is None or session.get("markets") \
+                    != markets:
+                session = _pricing_session(
+                    markets, rec, state.get("verdict_cache"))
+                state["_pricing_session"] = session
+            _price_session_slice(session)
+            state["verdicts"] = list(session["verdicts"])
+            state["verdict_cache"] = session["cache"]
+            state["pricing_complete"] = True
+            return state["verdicts"]
+        verdicts, cache = _price_markets_cached(
+            rec.get("markets", []), rec,
+            state.get("verdict_cache"))
+        state["verdicts"] = verdicts
+        state["verdict_cache"] = cache
+        state["pricing_complete"] = True
         return state["verdicts"]
 
     def _log_verdicts(stamp, markets, verdicts):
@@ -6239,6 +6489,16 @@ def main(page: ft.Page):
             limit = state["card_limit"]
             grouped = state["sort"] in ("pull", "time")
             by_date = state["sort"] == "resolve"
+            # BUILD 60 visible-games harvest: remember the
+            # games this render actually put in front of the
+            # user, in the order shown — the next pull's
+            # per-game menu harvest fetches those first.
+            _vis_ids = []
+            for _vm, _vv, _ve in shown[:limit]:
+                _eid = _vm.get("fd_event_id")
+                if _eid is not None and _eid not in _vis_ids:
+                    _vis_ids.append(_eid)
+            state["visible_event_ids"] = _vis_ids
             last_sport = None
             last_date = None
             _n_rendered = 0
@@ -6350,7 +6610,8 @@ def main(page: ft.Page):
             return
         state["pull_busy"] = True
         try:
-            rec = pull_menu()
+            rec = pull_menu(
+                preferred_ids=state.get("visible_event_ids"))
             state["last_pull_at"] = time.monotonic()
             if auto and not rec.get("verified") \
                     and state["slate"] is not None \
@@ -6365,6 +6626,8 @@ def main(page: ft.Page):
                 return
             state["slate"] = rec
             state["verdicts"] = None
+            state["pricing_complete"] = False
+            state["_pricing_session"] = None
             state["card_limit"] = CARD_PAGE
             state["parlay_legs"] = []
             state["protected_confirm"] = False
@@ -6443,8 +6706,14 @@ def main(page: ft.Page):
         with _UPDATE_LOCK:
             state["pull_armed"] = True
             state["last_pull_at"] = time.monotonic()
-            label = SPORT_LABELS.get(state["chosen_sport"],
-                                      state["chosen_sport"])
+            # BUILD 60: the manual Pull loads the sport the
+            # board is showing when it shows one (the scoped
+            # worker routes it the same way), else the
+            # chooser's sport — the label names the real
+            # target.
+            _target = auto_pull_sport(state.get("sport_view"),
+                                      state.get("chosen_sport"))
+            label = SPORT_LABELS.get(_target, _target)
             status.value = f"Pulling {label}\u2026"
             cards_list.controls = skeleton_cards()
             if AUTO_PULL_ENABLED:
@@ -6468,7 +6737,9 @@ def main(page: ft.Page):
         try:
             stamp = datetime.now().astimezone().isoformat(
                 timespec="seconds")
-            menus = _fetch_event_menus(markets, stamp)
+            menus = _fetch_event_menus(
+                markets, stamp,
+                preferred_ids=state.get("visible_event_ids"))
             if not menus:
                 return
             merged = merge_menu_harvest(state["slate"], sport,
@@ -6502,12 +6773,13 @@ def main(page: ft.Page):
             return
         state["pull_busy"] = True
         # v12.28: an auto tick loads the sport in front of the
-        # user alone (auto_pull_sport); a manual pull loads
-        # the chooser's sport, as its button promises.
-        sport = (auto_pull_sport(state.get("sport_view"),
-                                 state.get("chosen_sport"))
-                 if auto else
-                 state.get("chosen_sport") or "nfl")
+        # user alone (auto_pull_sport). BUILD 60: a MANUAL
+        # scoped pull now routes the same way — when the
+        # board is showing one sport, Pull loads THAT sport;
+        # otherwise it loads the chooser's sport, as its
+        # button promises.
+        sport = auto_pull_sport(state.get("sport_view"),
+                                state.get("chosen_sport"))
         label = SPORT_LABELS.get(sport, sport.upper())
         try:
             partial = pull_menu_sport(sport)
@@ -6533,6 +6805,8 @@ def main(page: ft.Page):
             state["slate"] = merge_sport_pull(state["slate"],
                                                partial)
             state["verdicts"] = None
+            state["pricing_complete"] = False
+            state["_pricing_session"] = None
             state["card_limit"] = CARD_PAGE
             state["parlay_legs"] = []
             state["protected_confirm"] = False
@@ -6561,6 +6835,69 @@ def main(page: ft.Page):
                 state["dismiss_splash"]()
             with _UPDATE_LOCK:
                 page.update()
+            # BUILD 60 incremental rest (MANUAL pulls only —
+            # an auto tick never triggers this): the scoped
+            # pull has landed and rendered; now bring the
+            # rest of the board up to date inside this same
+            # worker. pull_busy stays held the whole time, so
+            # no competing pull can start. Each remaining
+            # sport is pulled and merged WITHOUT a reprice or
+            # render of its own — the fingerprint cache makes
+            # the one final pricing pass cheap — the snapshot
+            # is saved once at the end, and the board renders
+            # once at the end. A routed sport (one whose
+            # markets ride another sport's page) is skipped:
+            # its host's pull in this same chain already
+            # refreshed it. Recording stays per-slice honest:
+            # each merged slice is recorded the way the
+            # scoped flow records a partial — under its own
+            # stamp, only its own markets — never as one
+            # full-slate record pretending every sport was
+            # seen at a single moment.
+            if not auto:
+                _chained = []
+                for _rest in list(b5.FANDUEL_EVENT_TYPES):
+                    if _rest == sport:
+                        continue
+                    if _ROUTED_SPORT_HOST.get(
+                            _rest, _rest) != _rest:
+                        continue  # routed: its host covers it
+                    try:
+                        _p2 = pull_menu_sport(_rest)
+                    except Exception:
+                        continue
+                    state["slate"] = merge_sport_pull(
+                        state["slate"], _p2)
+                    _e2 = (_p2.get("sports") or {}).get(
+                        _rest) or {}
+                    if "error" not in _e2:
+                        _chained.append(_p2)
+                if _chained:
+                    state["verdicts"] = None
+                    state["pricing_complete"] = False
+                    state["_pricing_session"] = None
+                    save_snapshot(state["slate"])
+                    for _p2 in _chained:
+                        record_pull(state["slate"], _p2)
+                    refresh_stamp()
+                    status.value = (
+                        status.value
+                        + f" Then pulled the rest of the "
+                          f"board sport by sport "
+                          f"({len(_chained)} more) — every "
+                          f"sport keeps its own pull time.")
+                    if state["view"] == "board":
+                        render_cards()
+                    if state["view"] == "stage":
+                        render_stage()
+                    _prev_golden = state.get("golden_count", 0)
+                    state["golden_count"] = _golden_count()
+                    refresh_slip_badge()
+                    if _prev_golden == 0 \
+                            and state["golden_count"] > 0:
+                        play_sound("golden")
+                    with _UPDATE_LOCK:
+                        page.update()
             # The per-game menus follow in the background
             # (v12.3 amendment) — scheduled LAST, after the
             # pull's own merge, save, pricing and render are
@@ -6616,21 +6953,73 @@ def main(page: ft.Page):
 
     def _boot_worker():
         # The first pricing pass, off the paint path (F4).
+        # BUILD 60: the boot worker also owns the snapshot
+        # parse (deferred past first paint — main() built the
+        # shell with no slate at all) and prices
+        # PROGRESSIVELY: the first chunk of markets is priced,
+        # published with honest UNPRICED placeholders for the
+        # rest, and rendered; the remaining chunks price
+        # behind that board in this same worker, and the
+        # board re-renders when the pass completes. While the
+        # pass is mid-flight the _boot_pricing guard lets the
+        # board read the partial pass; recording, panel and
+        # ledger paths never run at boot, and
+        # ensure_verdicts finishes the pass synchronously
+        # for any later caller.
         try:
-            ensure_verdicts()
-            state["golden_count"] = _golden_count()
-            refresh_slip_badge()
-            state["animate_next"] = True
-            if status.value == "Pricing the last pull…":
-                status.value = ""
-            if state["view"] == "board":
-                show_board_segment(state["board_seg"])
-            refresh_stamp()
+            rec = load_snapshot()
+            state["slate"] = rec
+            _CURRENT_SLATE["rec"] = rec
+            if rec:
+                status.value = "Pricing the last pull…"
+                session = _pricing_session(
+                    rec.get("markets", []), rec,
+                    state.get("verdict_cache"))
+                state["_pricing_session"] = session
+                state["_boot_pricing"] = True
+                _price_session_slice(session, PRICING_CHUNK)
+                state["verdicts"] = _session_verdicts(session)
+                state["verdict_cache"] = session["cache"]
+                state["pricing_complete"] = (
+                    session["next"] >= len(session["markets"]))
+                state["golden_count"] = _golden_count()
+                refresh_slip_badge()
+                state["animate_next"] = True
+                if state["view"] == "board":
+                    show_board_segment(state["board_seg"])
+                refresh_stamp()
+                while session["next"] < len(session["markets"]):
+                    _price_session_slice(session, PRICING_CHUNK)
+                    state["verdicts"] = _session_verdicts(
+                        session)
+                    state["verdict_cache"] = session["cache"]
+                state["pricing_complete"] = True
+                state["_boot_pricing"] = False
+                state["verdicts"] = list(session["verdicts"])
+                state["golden_count"] = _golden_count()
+                refresh_slip_badge()
+                if status.value == "Pricing the last pull…":
+                    status.value = ""
+                if state["view"] == "board":
+                    show_board_segment(state["board_seg"])
+                refresh_stamp()
+            else:
+                state["pricing_complete"] = True
+                state["golden_count"] = _golden_count()
+                refresh_slip_badge()
+                state["animate_next"] = True
+                if state["view"] == "board":
+                    show_board_segment(state["board_seg"])
+                refresh_stamp()
             if state.get("dismiss_splash"):
                 state["dismiss_splash"]()
             with _UPDATE_LOCK:
                 page.update()
         except Exception as e:
+            # A failed boot pass must never strand the board
+            # on placeholders: lift the guard so the next
+            # ensure_verdicts finishes the pass synchronously.
+            state["_boot_pricing"] = False
             status.value = (f"Pricing the last pull failed on "
                             f"this device: {type(e).__name__}: {e}")
             try:
@@ -6658,6 +7047,8 @@ def main(page: ft.Page):
         # Same off-thread rule as _pull_worker.
         try:
             state["verdicts"] = None  # re-run checkers on the pull
+            state["pricing_complete"] = False
+            state["_pricing_session"] = None
             state["parlay_legs"] = []
             verdicts = ensure_verdicts()
             priced = sum(1 for v in verdicts
@@ -8443,6 +8834,19 @@ def main(page: ft.Page):
                 f"{pack.get('exported_at')} · seeded at startup: "
                 f"{'yes' if PACK_STATUS.get('seeded') else 'no'}")
 
+    def _fit_stamp_line() -> str:
+        # BUILD 60: the boot fit report's Dev line — how
+        # many of the bundled league pricing files the
+        # engine can actually read on this device, with the
+        # missing ones named.
+        missing = FIT_STATUS.get("missing") or []
+        line = (f"{len(FIT_STATUS.get('present') or [])} of "
+                f"{len(FIT_STATUS.get('expected') or [])} "
+                f"league files loaded")
+        if missing:
+            line += f" — missing: {', '.join(missing)}"
+        return line
+
     def _instruments_line() -> str:
         n, total = instruments_bundled()
         if n == 0:
@@ -8468,6 +8872,8 @@ def main(page: ft.Page):
                     _kv_row("Internal id", INTERNAL_ID),
                     _kv_row("Evidence pack",
                             _pack_stamp_line()),
+                    _kv_row("Pricing data",
+                            _fit_stamp_line()),
                     _kv_row("Instruments",
                             _instruments_line())]))
             credit = ft.Container(
@@ -9728,6 +10134,19 @@ def main(page: ft.Page):
         hint_text="Search teams, markets, leagues\u2026",
         prefix_icon=ft.Icons.SEARCH, text_size=13,
         on_change=on_search)
+    # BUILD 60 boot fit report, on the board: when a bundled
+    # league pricing file did not load on this device, the
+    # board says so in plain words above the cards — those
+    # leagues' markets stay unpriced, and the user hears it
+    # from the app, not from a silent gap in the prices.
+    fit_warn_ctrl = ft.Text("", size=12, color=WARN)
+    if FIT_STATUS.get("missing"):
+        fit_warn_ctrl.value = (
+            "Some leagues cannot price on this device — "
+            "their pricing data did not load: "
+            + ", ".join(FIT_STATUS["missing"])
+            + ". Those markets stay unpriced until the data "
+              "is fixed.")
     # v12.1 texture: the board's working header rides in one
     # band (BOARD_HEADER_GRADIENT — the one header with accent
     # in the wash): the v12.3 sport chooser + scoped Pull /
@@ -9753,6 +10172,7 @@ def main(page: ft.Page):
                     secondary_button("Price Slate", on_price)]),
                 pull_age_ctrl,
                 status,
+                fit_warn_ctrl,
                 ft.Row(spacing=8, controls=[
                     ft.Icon(ft.Icons.SORT, size=18, color=ACCENT),
                     ft.Dropdown(
