@@ -190,6 +190,152 @@ def parse_scoreboard(league, day, payload):
 
 
 # ------------------------------------------------------------------
+# BUILD 61 (additive): live (in-progress) state. The completed
+# parser above is untouched; this section parses events whose
+# status.type.state is "in" into live-state dicts carrying the
+# score, period and clock, plus units_remaining expressed in
+# the sport's own clock (minutes of regulation for NBA / NFL /
+# NHL, innings for MLB) — the unit pricing_insights
+# .live_win_probability consumes.
+# ------------------------------------------------------------------
+
+#: Regulation shape per league for the live clock: periods
+#: and minutes per period (MLB is innings-shaped instead).
+LIVE_SHAPE = {
+    "nba": {"periods": 4, "period_minutes": 12.0,
+            "ot_minutes": 5.0},
+    "nfl": {"periods": 4, "period_minutes": 15.0,
+            "ot_minutes": 10.0},
+    "nhl": {"periods": 3, "period_minutes": 20.0,
+            "ot_minutes": 5.0},
+    "mlb": {"periods": 9, "period_minutes": None,
+            "ot_minutes": None},
+    "ncaaf": {"periods": 4, "period_minutes": 15.0,
+              "ot_minutes": 15.0},
+    "ncaab": {"periods": 2, "period_minutes": 20.0,
+              "ot_minutes": 5.0},
+}
+
+
+def _clock_minutes(status):
+    """Minutes remaining in the current period from an ESPN
+    status block: status.clock is seconds remaining in the
+    period on the wire; displayClock ("M:SS") is the fallback.
+    None when neither reads."""
+    clock = status.get("clock")
+    if isinstance(clock, (int, float)):
+        return float(clock) / 60.0
+    disp = status.get("displayClock")
+    if isinstance(disp, str) and ":" in disp:
+        try:
+            mm, ss = disp.split(":", 1)
+            return int(mm) + float(ss) / 60.0
+        except ValueError:
+            return None
+    return None
+
+
+def _units_remaining(league, period, status):
+    """Time left in the sport's own units (see LIVE_SHAPE).
+    Clock sports: full periods after this one plus the clock
+    left in this one; overtime collapses to the OT clock.
+    MLB: innings — the rest of the current inning counts as
+    half an inning on average; past the ninth a tied game
+    carries one inning of runway. None when the period does
+    not read (the caller then shows no live number)."""
+    shape = LIVE_SHAPE.get(league)
+    if shape is None or not isinstance(period, int) or period < 1:
+        return None
+    if league == "mlb":
+        if period < 9:
+            return float(9 - period) + 0.5
+        if period == 9:
+            return 0.5
+        return 1.0
+    clock = _clock_minutes(status)
+    if clock is None:
+        return None
+    if period <= shape["periods"]:
+        return (float((shape["periods"] - period)
+                      * shape["period_minutes"])
+                + min(clock, shape["period_minutes"]))
+    return min(clock, shape["ot_minutes"])
+
+
+def parse_live_scoreboard(league, day, payload):
+    """One day's scoreboard payload -> in-progress game dicts.
+    PURE. Only events with status.type.state == "in" are
+    shaped (finals stay parse_scoreboard's job, pre-games are
+    neither). Each dict: {"league", "espn_id", "date" (the
+    QUERY date, same convention as the settled parser),
+    "home"/"away" (_shape_team blocks), "home_score",
+    "away_score", "period", "clock" (the raw displayClock),
+    "units_remaining"}. An event whose scores or period do
+    not parse is skipped, not guessed."""
+    day = _as_date(day)
+    stamp = day.isoformat()
+    out = []
+    for event in (payload or {}).get("events") or []:
+        status = (event.get("status") or {})
+        stype = status.get("type") or {}
+        if stype.get("state") != "in":
+            continue
+        competitions = event.get("competitions") or []
+        if not competitions:
+            continue
+        competitors = competitions[0].get("competitors") or []
+        home_c = next((c for c in competitors
+                       if c.get("homeAway") == "home"), None)
+        away_c = next((c for c in competitors
+                       if c.get("homeAway") == "away"), None)
+        if home_c is None or away_c is None:
+            continue
+        try:
+            home_score = int(home_c.get("score"))
+            away_score = int(away_c.get("score"))
+            period = int(status.get("period"))
+        except (TypeError, ValueError):
+            continue
+        out.append({
+            "league": league,
+            "espn_id": event.get("id"),
+            "date": stamp,
+            "home": _shape_team(home_c),
+            "away": _shape_team(away_c),
+            "home_score": home_score,
+            "away_score": away_score,
+            "period": period,
+            "clock": status.get("displayClock"),
+            "units_remaining": _units_remaining(
+                league, period, status),
+        })
+    return out
+
+
+def fetch_live_day(league, day, timeout=20):
+    """Fetch and shape one day's IN-PROGRESS games for
+    `league` (same endpoint as fetch_day). Raises
+    ResultsFeedError on any failure, exactly as fetch_day."""
+    url = scoreboard_url(league, day)
+    req = urllib.request.Request(
+        url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read()
+    except (urllib.error.URLError, OSError) as exc:
+        raise ResultsFeedError(
+            "live fetch failed for {} {}: {}".format(
+                league, day, exc))
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ResultsFeedError(
+            "unparseable live scoreboard for {} {}: {}".format(
+                league, day, exc))
+    return parse_live_scoreboard(league, day, payload)
+
+
+# ------------------------------------------------------------------
 # fetching (I/O)
 # ------------------------------------------------------------------
 
