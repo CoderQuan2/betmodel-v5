@@ -8735,7 +8735,15 @@ def team_totals_price(sport, home, away, team_side="home",
 
 
 def engine_price(sport, kind, home, away, side="home", line=None,
-                 competition=None, segment=None):
+                 competition=None, segment=None, history=None):
+    # `history` (Build 60) is the deep-history funnel dict for
+    # this matchup (deep_history.history_for's shape). It is
+    # accepted here so the funnel contract is explicit at the
+    # pricing entry point; the bounded history adjustment
+    # itself lives in _straight (the straight path owns the
+    # priced probability the phi/ensemble steps then see), and
+    # future lane pricers may read it here. Ignored in this
+    # function today — passing it changes nothing engine-side.
     if kind == "segment":
         return segment_price(sport, home, away, segment, side,
                              line, competition)
@@ -10163,6 +10171,76 @@ def _grade_and_gate(mkt, p_model, p_final, p_pess, ctx):
     return grade, tags, verdict, verdict_reason, fails
 
 
+def _history_shift(history, side):
+    """Bounded deep-history lean for one straight market
+    (Build 60). Consumes exactly the funnel dict
+    deep_history.history_for returns: home/away form dicts
+    (won/lost/played/win_pct, home_won/home_played,
+    away_won/away_played) and the h2h dict (played/a_won/
+    b_won, a = the home team).
+
+    Components, each in [-1, 1], each gated on a minimum
+    settled sample: recent form (both forms, played >= 3),
+    venue form (the home team's home record vs the away
+    team's away record, >= 3 each), and head-to-head (the
+    home side's share of the last meetings, played >= 2).
+    Weights 0.5 / 0.3 / 0.2 renormalized over the components
+    that qualified. Returns (shift_pts, provenance): the
+    shift in percentage points ALREADY MAPPED to the priced
+    side (computed for the home side, negated when the priced
+    side is away), and the note fragment naming only the
+    components used. (None, no-component provenance) when
+    nothing qualified — the caller then leaves p untouched
+    but still stamps the note, so a supplied-but-thin history
+    is never silent."""
+    home_form = history.get("home") or {}
+    away_form = history.get("away") or {}
+    h2h = history.get("h2h") or {}
+    parts = []
+    weighted = 0.0
+    weight_sum = 0.0
+    form_used = False
+    if home_form.get("played", 0) >= 3 \
+            and away_form.get("played", 0) >= 3 \
+            and home_form.get("win_pct") is not None \
+            and away_form.get("win_pct") is not None:
+        form_d = home_form["win_pct"] - away_form["win_pct"]
+        weighted += 0.5 * form_d
+        weight_sum += 0.5
+        form_used = True
+    venue_used = False
+    if home_form.get("home_played", 0) >= 3 \
+            and away_form.get("away_played", 0) >= 3:
+        venue_d = home_form["home_won"] / home_form["home_played"] \
+            - away_form["away_won"] / away_form["away_played"]
+        weighted += 0.3 * venue_d
+        weight_sum += 0.3
+        venue_used = True
+    h2h_used = False
+    if h2h.get("played", 0) >= 2:
+        h2h_d = (h2h["a_won"] - h2h["b_won"]) / h2h["played"]
+        weighted += 0.2 * h2h_d
+        weight_sum += 0.2
+        h2h_used = True
+    if not weight_sum:
+        return None, " | deep history: not enough settled " \
+                     "games to lean on (no shift)"
+    if form_used or venue_used:
+        parts.append(f"home form {home_form.get('won')}-"
+                     f"{home_form.get('lost')} "
+                     f"(n={home_form.get('played')})")
+        parts.append(f"away form {away_form.get('won')}-"
+                     f"{away_form.get('lost')} "
+                     f"(n={away_form.get('played')})")
+    if h2h_used:
+        parts.append(f"meetings {h2h.get('played')} "
+                     f"(home won {h2h.get('a_won')})")
+    shift_home = max(-3.0, min(3.0, 8.0 * (weighted / weight_sum)))
+    shift_pts = -shift_home if side == "away" else shift_home
+    parts.append(f"shift {shift_pts:+.1f} pts")
+    return shift_pts, " | deep history: " + ", ".join(parts)
+
+
 def _straight(mkt, ctx, kind):
     """Shared checker for engine-priced straight markets."""
     if mkt.get("quotes"):
@@ -10175,9 +10253,30 @@ def _straight(mkt, ctx, kind):
                            mkt.get("away"),
                            mkt.get("side", "home"), mkt.get("line"),
                            competition=mkt.get("competition"),
-                           segment=mkt.get("segment"))
+                           segment=mkt.get("segment"),
+                           history=mkt.get("history"))
     if p is None:
         return _verdict(mkt, "UNPRICED", note=info)
+    history = mkt.get("history")
+    if history and kind in ("moneyline", "spread"):
+        # Build 60 deep-history lean: applied HERE — after the
+        # engine price exists, before phi/ensemble — so the
+        # adjustment is part of the priced probability the
+        # rest of the pipeline (phi, ensemble blend, grade,
+        # gate, pessimistic bound) sees, not a post-hoc nudge
+        # to the finished verdict. Moneyline and spread only:
+        # a spread prices through this same win-probability
+        # lane, so the probability shift applies to it
+        # unchanged; totals / team totals / props take no
+        # shift. With no history supplied (every pre-Build-60
+        # caller) this block never runs and the path is
+        # byte-identical to before.
+        shift_pts, provenance = _history_shift(
+            history, mkt.get("side", "home"))
+        info = dict(info)
+        info["detail"] = info.get("detail", "") + provenance
+        if shift_pts is not None:
+            p = max(0.01, min(0.99, p + shift_pts / 100.0))
     if info.get("fragile"):
         mkt = {**mkt, "_fragile": True}
     lane = _lane_for(mkt)
