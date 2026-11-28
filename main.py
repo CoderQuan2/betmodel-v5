@@ -1457,6 +1457,11 @@ HARD_MOVE_PTS = 3.0
 #: one level — every add/remove pushes, Undo pops).
 SLIP_UNDO_LIMIT = 20
 
+#: BUILD 61 (§1): this run's measured boot timings, filled
+#: in by main() at the real milestones and persisted into
+#: the boot report when the first priced board lands.
+_BOOT_TIMINGS: dict = {}
+
 
 # ---------------- §1: the on-device boot / self report ----------
 
@@ -1957,6 +1962,27 @@ def followed_alert_lines(records, follows, slate_markets=None,
             lines.append(f"Followed: {label} is a BET NOW "
                          f"verdict on this pull.")
     return lines
+
+
+def followed_first(entries, follows):
+    """§8b: stable partition — entries on a followed side
+    (either team, or the player on a prop) pin to the top of
+    the board, relative order otherwise untouched."""
+    teams = set((follows or {}).get("teams") or [])
+    players = set((follows or {}).get("players") or [])
+    if not teams and not players:
+        return entries
+
+    def _hit(entry):
+        m = entry[0]
+        return (team_name(m, "home") in teams
+                or team_name(m, "away") in teams
+                or m.get("home") in teams
+                or m.get("away") in teams
+                or m.get("player") in players)
+
+    return ([e for e in entries if _hit(e)]
+            + [e for e in entries if not _hit(e)])
 
 
 def ui_state_path() -> str:
@@ -4668,7 +4694,8 @@ _FONT_CACHE = {}
 _CARD_ACTION_LABELS = ("COPY LABEL", "SLIP", "COLLAPSE")
 _ACTION_BAR_PX = 84     # the expanded action bar's height, px
 _CARD_HOOKS = {"refresh": None, "slip": None, "open_url": None,
-               "add_leg": None, "is_leg": None}
+               "add_leg": None, "is_leg": None,
+               "follow": None, "is_followed": None}
 # BUILD 60 (Item 3): the controls-depth mode — an expanded
 # card renders its FACE ONLY as a bitmap and carries its
 # depth as REAL controls beneath it (_depth_controls), so
@@ -4683,7 +4710,8 @@ _RENDER_STAMPS = {}     # per-card "card rendered" stamp, cached
 
 
 def bind_card_hooks(refresh=None, slip=None, open_url=None,
-                    add_leg=None, is_leg=None):
+                    add_leg=None, is_leg=None, follow=None,
+                    is_followed=None):
     """main() binds the app's own navigation here (the
     bind_clipboard pattern): refresh re-shows the current
     view (a card tap toggles expansion by re-rendering
@@ -4706,6 +4734,10 @@ def bind_card_hooks(refresh=None, slip=None, open_url=None,
         _CARD_HOOKS["add_leg"] = add_leg
     if is_leg is not None:
         _CARD_HOOKS["is_leg"] = is_leg
+    if follow is not None:
+        _CARD_HOOKS["follow"] = follow
+    if is_followed is not None:
+        _CARD_HOOKS["is_followed"] = is_followed
 
 
 def _card_key(mkt):
@@ -4978,6 +5010,36 @@ def _depth_sections(mkt, verdict, rec, quotes_by_game,
     if edge_pts is not None:
         anatomy.append(f"edge: {edge_pts:+.1f} pts (model P - "
                        f"implied P at the pulled price)")
+    # BUILD 61 (§5): the uncertainty interval, when the UI
+    # hand-off merged one into this verdict copy.
+    _iv_line = interval_text(verdict.get("interval"))
+    if _iv_line:
+        anatomy.append(f"uncertainty: {_iv_line}")
+    # BUILD 61 (§6): the live number, clearly labelled —
+    # display state only; the recorded verdict stays the
+    # pregame one.
+    _live = verdict.get("live")
+    if _live:
+        anatomy.append(
+            f"LIVE: {_live['label']} win probability now "
+            f"{_live['p_side'] * 100:.0f}% (pregame "
+            f"{_live['p_pregame'] * 100:.0f}%) — live numbers "
+            f"are display only and are never recorded as "
+            f"verdicts")
+    # BUILD 61 (§7): stale-line evidence, when flagged.
+    _stale = verdict.get("stale_line")
+    if _stale:
+        import datetime as _dtmod
+        _when = _dtmod.datetime.fromtimestamp(
+            _stale["last_move_at"]).strftime("%H:%M") \
+            if _stale.get("last_move_at") else "?"
+        anatomy.append(
+            f"STALE LINE: this price has not moved in "
+            f"{_stale.get('pulls_since_move')} pulls "
+            f"(since {_when}, "
+            f"{_stale.get('frozen_minutes'):.0f} min) while "
+            f"comparable markets moved "
+            f"{_stale.get('peer_move_pts'):.1f} implied points")
     if mkt.get("line") is not None:
         anatomy.append(f"line: {mkt['line']} · side: "
                        f"{side_label(mkt)}")
@@ -5738,6 +5800,24 @@ def _depth_controls(mkt, verdict, rec, quotes_by_game,
             slip_btn,
             secondary_button("Open slip", _open_slip),
             tertiary_button("Collapse", _collapse)]))
+    # BUILD 61 (§8b): the follow toggle for this card's side
+    # (the player on a prop, else the priced side's team).
+    _fol_hook = _CARD_HOOKS.get("follow")
+    _isf_hook = _CARD_HOOKS.get("is_followed")
+    if _fol_hook is not None:
+        _followed = bool(_isf_hook is not None
+                         and _isf_hook(mkt))
+
+        def _toggle_follow(_e, _mkt=mkt):
+            _fol_hook(_mkt)
+            hook = _CARD_HOOKS.get("refresh")
+            if hook is not None:
+                hook()
+
+        controls.append(ft.Row(spacing=6, wrap=True, controls=[
+            secondary_button(
+                "Following — tap to unfollow" if _followed
+                else "Follow this side", _toggle_follow)]))
     return ft.Column(spacing=6, tight=True, controls=controls)
 
 
@@ -7111,7 +7191,29 @@ def main(page: ft.Page):
              "stocks_seg": "tape", "stocks_sym": "MSTR",
              "stocks_expiry": None, "stocks_busy": False,
              "stocks_note": "",
-             "holdings": load_holdings()}
+             "holdings": load_holdings(),
+             # BUILD 61: follows (persisted), the slip undo
+             # stack + stake, live games/probabilities,
+             # stale-line badges and the follow alert strip.
+             "follows": load_follows(),
+             "slip_undo": [], "slip_stake": "10",
+             "live_games": [], "live_probs": {},
+             "stale_badges": {}, "follow_alerts": [],
+             "brief": None}
+    # BUILD 61 (§8a): restore the standing board state —
+    # segment + expanded cards — from the persisted UI state.
+    # (Scroll position is not restorable: Flet 1.0.4's
+    # page-level scroll exposes no offset to read back; the
+    # expanded card is the restore anchor that exists.)
+    try:
+        _ui61 = load_ui_state()
+        if _ui61.get("board_seg") in ("all", "finds"):
+            state["board_seg"] = _ui61["board_seg"]
+        for _k in _ui61.get("expanded") or []:
+            if isinstance(_k, list):
+                _CARD_DETAILS_OPEN.add(tuple(_k))
+    except Exception:
+        pass
     # _CURRENT_SLATE["rec"] stays None until the boot worker
     # loads the snapshot — the instrument server serves no
     # slate before the app itself has one.
@@ -7154,15 +7256,18 @@ def main(page: ft.Page):
     equations_view = ft.Column(spacing=8)
     dev_view = ft.Column(spacing=8)
     stocks_view = ft.Column(spacing=8)
+    brief_view = ft.Column(spacing=8)
     views = {"board": board_view, "slip": slip_view,
              "lab": record_view, "stage": stage_view,
              "more": more_view, "terms": terms_view,
              "equations": equations_view, "dev": dev_view,
-             "stocks": stocks_view}
+             "stocks": stocks_view, "brief": brief_view}
     # v13.0: Stocks joins as a sixth destination, appended so
     # the five standing indices (0-4) never move.
+    # BUILD 61 (§8g): Brief joins as a seventh, appended the
+    # same way — standing indices never move.
     TOP_VIEWS = ["board", "slip", "lab", "stage", "more",
-                 "stocks"]
+                 "stocks", "brief"]
 
     def _switcher(content):
         # v12.1 weighted switch: 260 ms ease-in-out-cubic both
@@ -7657,6 +7762,24 @@ def main(page: ft.Page):
     def on_search(e):
         state["search"] = e.control.value or ""
         state["card_limit"] = CARD_PAGE
+        # BUILD 61 (§8d): universal search — the standing
+        # text filter still applies below; on top of it, the
+        # exact-jump results: one tap posts the hit's market
+        # key through the build-60 selection resolver (the
+        # /api/selection path) and lands on the exact card.
+        try:
+            hits = search_universe(
+                state["search"],
+                (state["slate"] or {}).get("markets", []))
+            uni_search_results.controls = [
+                ft.TextButton(
+                    f"Go to: {bet_name(h['market'], None)['slip_label']}",
+                    icon=ft.Icons.MY_LOCATION,
+                    on_click=lambda _e, k=h["key"]:
+                    _selection_from_3d({"market_key": k}))
+                for h in hits[:8]]
+        except Exception:
+            pass
         render_cards()
 
     def on_show_more(_e):
@@ -7795,11 +7918,27 @@ def main(page: ft.Page):
             # list. There is no per-slate switch row to
             # rebuild at all anymore.
             shown = apply_toggles(entries)
+            # BUILD 61 (§8b): followed sides pin to the top.
+            shown = followed_first(shown, state.get("follows"))
             if len(shown) != len(entries):
                 _count_text = (f"{len(shown)} of "
                                f"{len(entries)} markets")
             else:
                 _count_text = f"{len(entries)} markets"
+            # BUILD 61 (§8c): while the pricing pass is still
+            # running, the count line carries priced/total.
+            if not state.get("pricing_complete", True):
+                _priced_n = sum(
+                    1 for _v in (state.get("verdicts") or [])
+                    if (_v or {}).get("state") == "PRICED")
+                _count_text += (f" · priced {_priced_n} of "
+                                f"{len(entries)}")
+            # BUILD 61 (§8a): persist the standing board
+            # state (segment + expanded cards) for cold start.
+            save_ui_state({
+                "board_seg": state.get("board_seg"),
+                "expanded": [list(_k) for _k in
+                             _CARD_DETAILS_OPEN]})
             ordered = []
             if state.get("league_filter"):
                 # arrived from the 3D panel (Coverage /
@@ -7825,6 +7964,24 @@ def main(page: ft.Page):
                             "Clear filter",
                             on_click=lambda _e:
                             clear_league_filter())]))
+            # BUILD 61 (§8b): the follow alert strip, at the
+            # top of the board when it has anything to say.
+            if state.get("follow_alerts"):
+                ordered.append(ft.Container(
+                    bgcolor=RAISED, border_radius=8, padding=8,
+                    content=ft.Column(spacing=2, tight=True,
+                                      controls=[
+                                          ft.Text(
+                                              "Followed sides",
+                                              size=11, color=GOLD,
+                                              weight=ft.FontWeight
+                                              .BOLD)] + [
+                                          ft.Text(_al, size=11,
+                                                  color=DIM,
+                                                  height=1.3)
+                                          for _al in
+                                          state["follow_alerts"]
+                                          [:6]])))
             markets = rec.get("markets", [])
             quotes = game_quotes(markets)
             ctx = lane_contexts(markets)
@@ -7863,8 +8020,36 @@ def main(page: ft.Page):
                     ordered.append(_header_image(
                         f"{SPORT_LABELS.get(last_sport, (last_sport or '—').upper())}"
                         f" · {n_sport} markets", INK))
+                # BUILD 61 (§6/§7): live + stale display
+                # state rides a COPY of the verdict into the
+                # card — the session's verdicts stay pure and
+                # the ledger keeps the pregame record.
+                _disp = verdict
+                _extras = {}
+                _lp = (state.get("live_probs") or {}).get(
+                    (mkt.get("sport"), team_name(mkt, "home"),
+                     team_name(mkt, "away")))
+                if _lp:
+                    _side_p = (_lp["p_home"]
+                               if mkt.get("side") != "away"
+                               else 1.0 - _lp["p_home"]
+                               - _lp.get("p_tie", 0.0))
+                    _extras["live"] = {
+                        "label": (team_name(mkt, "home")
+                                  if mkt.get("side") != "away"
+                                  else team_name(mkt, "away")),
+                        "p_side": _side_p,
+                        "p_pregame": (_lp["p_pregame"]
+                                      if mkt.get("side") != "away"
+                                      else 1.0 - _lp["p_pregame"])}
+                _sb = (state.get("stale_badges") or {}).get(
+                    history_store.market_key(mkt))
+                if _sb:
+                    _extras["stale_line"] = _sb
+                if _extras:
+                    _disp = {**verdict, **_extras}
                 _card = build_card_safe(
-                    mkt, verdict, rec, quotes, edge_pts=edge,
+                    mkt, _disp, rec, quotes, edge_pts=edge,
                     lane_ctx=ctx, on_chart=_card_chart,
                     on_toggle=render_cards,
                     bankroll=_parse_bankroll(
@@ -7911,6 +8096,42 @@ def main(page: ft.Page):
 
             def _finish():
                 cards_receipt.value = _receipt_text
+                # BUILD 61 (§8f): wide layout — the first
+                # expanded card's depth fills the right pane.
+                try:
+                    _wide = (page.width or 0) >= 1200
+                    _exp = next(
+                        ((m, v) for m, v, _e in shown
+                         if _card_key(m) in _CARD_DETAILS_OPEN),
+                        None)
+                    if _wide and _exp is not None:
+                        _secs = _depth_sections(
+                            _exp[0], _exp[1], rec, quotes,
+                            lane_ctx=ctx)
+                        detail_pane.controls = [
+                            ft.Text("Card depth", size=13,
+                                    color=INK,
+                                    weight=ft.FontWeight.BOLD)] + [
+                            ft.Container(
+                                bgcolor=CARD_BG, border_radius=8,
+                                padding=8,
+                                content=ft.Column(
+                                    spacing=2, tight=True,
+                                    controls=[
+                                        ft.Text(_t, size=11,
+                                                color=ACCENT,
+                                                weight=ft
+                                                .FontWeight.BOLD)]
+                                    + [ft.Text(_ln, size=11,
+                                               color=DIM,
+                                               height=1.3)
+                                       for _ln in _lines]))
+                            for _t, _lines in _secs]
+                        detail_pane.visible = True
+                    else:
+                        detail_pane.visible = False
+                except Exception:
+                    pass
 
             _dispatch_apply({
                 "reset": _reset,
@@ -7994,6 +8215,14 @@ def main(page: ft.Page):
                                 f"nothing assumed in its place; "
                                 f"every market stamps UNPRICED.")
             state["animate_next"] = True
+            # BUILD 61: a landed pull refreshes the stale
+            # badges + follow alerts, and re-fetches live
+            # state for the new board.
+            _refresh_board_extras()
+            try:
+                page.run_thread(_live_refresh_worker)
+            except Exception:
+                pass
             render_cards()
             if state["view"] == "stage":
                 render_stage()
@@ -8338,6 +8567,13 @@ def main(page: ft.Page):
                         _session_verdicts(session),
                         session["intervals"])
                     state["verdict_cache"] = session["cache"]
+                    # BUILD 61 (§8c): the pricing progress
+                    # readout — priced/total on the board's
+                    # status line while the pass runs.
+                    status.value = (
+                        f"Pricing the last pull… "
+                        f"{session['next']} of "
+                        f"{len(session['markets'])} priced")
                 state["pricing_complete"] = True
                 state["_boot_pricing"] = False
                 state["verdicts"] = verdicts_with_intervals(
@@ -8373,6 +8609,24 @@ def main(page: ft.Page):
                     page.update()
             except Exception:
                 pass
+        # BUILD 61 (§1): the first priced board just landed —
+        # record the measured timing and persist the boot
+        # report; (§7/§8b) refresh badges + follow alerts;
+        # (§6) start the live-state fetch.
+        try:
+            if "first_priced_board" not in _BOOT_TIMINGS:
+                _BOOT_TIMINGS["first_priced_board"] = round(
+                    time.monotonic() - _BOOT_T0, 3)
+                save_boot_report(
+                    collect_boot_report(_BOOT_TIMINGS))
+            _refresh_board_extras()
+            _refresh_live_probs()
+        except Exception:
+            pass
+        try:
+            page.run_thread(_live_refresh_worker)
+        except Exception:
+            pass
         # BUILD 60: pricing is complete — hand the deep
         # history its incremental update on its own thread.
         # The worker no-ops entirely on an empty store, so
@@ -9042,6 +9296,25 @@ def main(page: ft.Page):
                                     tooltip="Remove leg",
                                     on_click=lambda _e, i=i:
                                     on_remove_leg(i))])))
+            # BUILD 61 (§8e): same-game correlation warning —
+            # two legs sharing a game are not independent,
+            # whatever the combined math assumes.
+            if len(legs) >= 2:
+                _games = {}
+                for _m, _v in legs:
+                    _games.setdefault(
+                        (_m.get("sport"), _m.get("away"),
+                         _m.get("home")), []).append(_m)
+                _shared = [g for g, ms in _games.items()
+                           if len(ms) > 1]
+                if _shared:
+                    parlay_view.controls.append(ft.Text(
+                        "Warning: two or more legs share a game "
+                        f"({'; '.join(f'{g[2]} vs {g[1]}' for g in _shared)})"
+                        " — same-game legs are correlated, and "
+                        "the slip stamps UNPRICED below for "
+                        "exactly that reason.",
+                        size=11, color=WARN, height=1.35))
             else:
                 parlay_view.controls.append(empty_inline(
                     ft.Icons.RECEIPT_LONG, "No legs yet",
@@ -9076,8 +9349,37 @@ def main(page: ft.Page):
                         {"bankroll": e.control.value or ""})),
                 ft.Button("Update sizing",
                           on_click=lambda _e: render_parlay())]))
+            # BUILD 61 (§8e): stake for the live payout
+            # preview + the slip undo button.
+            parlay_view.controls.append(ft.Row(spacing=8, controls=[
+                ft.TextField(
+                    label="Stake $ — payout preview",
+                    value=state["slip_stake"], width=220,
+                    keyboard_type=ft.KeyboardType.NUMBER,
+                    on_change=lambda e: (
+                        state.update(
+                            {"slip_stake":
+                             e.control.value or ""}),
+                        render_parlay())),
+                ft.Button(
+                    "Undo",
+                    disabled=not state["slip_undo"],
+                    on_click=on_slip_undo)]))
             if legs:
                 parlay_view.controls.append(_combined_block(legs))
+                # BUILD 61 (§8e): copy the WHOLE slip as text,
+                # alongside the per-bet copy-label.
+                _whole = "\n".join(
+                    [bet_name(m, v)["slip_label"] for m, v in legs])
+                if not parlay_combine(legs)["same_game"]:
+                    _c = parlay_combine(legs)
+                    _whole += (f"\nParlay: {len(legs)} legs · "
+                               f"{_c['american']:+d} · model "
+                               f"{_c['model_p'] * 100:.1f}%")
+                parlay_view.controls.append(ft.Button(
+                    "Copy whole slip",
+                    on_click=lambda e, t=_whole:
+                    _copy_label(e, t)))
             page.update()
 
     def _combined_block(legs):
@@ -9127,6 +9429,18 @@ def main(page: ft.Page):
                 _kv_row("EV per $1",
                         f"{'+' if c['ev'] >= 0 else '-'}"
                         f"${abs(c['ev']):.2f}")]
+        # BUILD 61 (§8e): the live payout preview — stake x
+        # combined decimal odds, updating as legs change.
+        try:
+            _stake = float(state.get("slip_stake") or 0)
+        except (TypeError, ValueError):
+            _stake = 0.0
+        if _stake > 0:
+            rows.append(_kv_row(
+                "Payout preview",
+                f"stake ${_stake:.2f} pays "
+                f"${_stake * c['decimal']:.2f} "
+                f"(profit ${_stake * (c['decimal'] - 1):.2f})"))
         pills = [verdict_pill(c["verdict"])]
         sp = stance_pill(c["stance"])
         if sp is not None:
@@ -9168,6 +9482,19 @@ def main(page: ft.Page):
             border_radius=10, padding=12,
             content=ft.Column(spacing=6, controls=rows))
 
+    def _slip_push_undo():
+        # BUILD 61 (§8e): every add/remove pushes the prior
+        # leg list onto the undo stack (capped).
+        state["slip_undo"] = (
+            state["slip_undo"]
+            + [list(state["parlay_legs"])])[-SLIP_UNDO_LIMIT:]
+
+    def on_slip_undo(_e):
+        if state["slip_undo"]:
+            state["parlay_legs"] = state["slip_undo"].pop()
+            refresh_slip_badge()
+        render_parlay()
+
     def on_add_leg(_e):
         pick = state.get("parlay_pick")
         options = state.get("priced_options") or []
@@ -9185,11 +9512,13 @@ def main(page: ft.Page):
             page.update()
             return
         parlay_msg.value = ""
+        _slip_push_undo()
         state["parlay_legs"].append((mkt, verdict))
         render_parlay()
 
     def on_remove_leg(i):
         if 0 <= i < len(state["parlay_legs"]):
+            _slip_push_undo()
             state["parlay_legs"].pop(i)
         render_parlay()
 
@@ -10342,9 +10671,97 @@ def main(page: ft.Page):
                                        "at the number — you make the "
                                        "call.", size=11, color=WARN,
                                        height=1.35)])]))
+            # BUILD 61 (§1): the persisted on-device boot
+            # report, with its recording timestamp — measured
+            # values labelled measured, read back from app
+            # storage so it survives restart.
+            boot_box = ft.Container(
+                bgcolor=CARD_BG, border_radius=10, padding=12,
+                content=ft.Column(spacing=4, controls=[
+                    ft.Text(ln, size=11, color=DIM, height=1.3)
+                    for ln in boot_report_lines(
+                        load_boot_report())]))
             dev_view.controls = [
                 _sub_header("Dev", "Build, engine, and credit."),
-                identity, credit]
+                identity, boot_box, credit]
+            page.update()
+
+    # ---------------- Morning Brief (BUILD 61 §8g) ------------
+
+    def render_brief():
+        # A read-only distillation: overnight ledger grading
+        # (the self-grade report), today's followed teams'
+        # games, and the day's strongest current edges from
+        # the standing board. No new math lives here.
+        with _UPDATE_LOCK:
+            data = morning_brief_data(state["slate"],
+                                      state["follows"])
+            state["brief"] = data
+            ctrls = [screen_title(
+                "Morning Brief",
+                "Overnight grading, your followed teams, and "
+                "today's strongest edges — read-only.")]
+            rep = data.get("report") or {}
+            ctrls.append(ft.Text(
+                f"Date: {data.get('date')}", size=12, color=DIM))
+            if rep.get("gate") == "UNBUILT-DATA":
+                ctrls.append(ft.Text(
+                    "Grading: no graded verdicts yet — the "
+                    "ledger has nothing settled to grade, so "
+                    "the lean weights stand at build 60.",
+                    size=12, color=DIM, height=1.35))
+            else:
+                for lg, s in sorted(
+                        (rep.get("summaries") or {}).items()):
+                    ctrls.append(ft.Text(
+                        s, size=12, color=DIM, height=1.35))
+                for lg, adjs in sorted(
+                        (rep.get("adjustments") or {}).items()):
+                    for a in (adjs or [])[-1:]:
+                        ctrls.append(ft.Text(
+                            f"{lg} last adjustment: "
+                            f"{a.get('reason')}",
+                            size=11, color=FAINT, height=1.3))
+            games = data.get("followed_games") or []
+            ctrls.append(ft.Text(
+                "Followed teams playing", size=13, color=INK,
+                weight=ft.FontWeight.BOLD))
+            if games:
+                seen = set()
+                for m in games:
+                    label = (f"{team_name(m, 'away')} at "
+                             f"{team_name(m, 'home')}")
+                    if label not in seen:
+                        seen.add(label)
+                        ctrls.append(ft.Text(
+                            label, size=12, color=DIM))
+            else:
+                ctrls.append(ft.Text(
+                    "No followed teams on today's board — "
+                    "follow a side from any card's depth.",
+                    size=12, color=DIM, height=1.35))
+            ctrls.append(ft.Text(
+                "Strongest current edges", size=13, color=INK,
+                weight=ft.FontWeight.BOLD))
+            edges = []
+            for m, v in zip(
+                    (state["slate"] or {}).get("markets", []),
+                    state.get("verdicts") or []):
+                e = market_edge_pts(m, v or {})
+                if e is not None:
+                    edges.append((e, m, v))
+            edges.sort(key=lambda t: -t[0])
+            if edges:
+                for e, m, v in edges[:5]:
+                    ctrls.append(ft.Text(
+                        f"{bet_name(m, v)['slip_label']} — "
+                        f"edge {e:+.1f} pts",
+                        size=12, color=DIM, height=1.3))
+            else:
+                ctrls.append(ft.Text(
+                    "No priced edges on the current board.",
+                    size=12, color=DIM))
+            brief_view.controls = ctrls
             page.update()
 
     # ---------------- 3D — the instruments shelf ----------------
@@ -10393,9 +10810,139 @@ def main(page: ft.Page):
                 return
             if any(m is mkt for m, _v in state["parlay_legs"]):
                 return
+            _slip_push_undo()
             state["parlay_legs"].append((mkt, verdict))
             refresh_slip_badge()
             show(state["view"])
+
+    # BUILD 61 (§8b): follows — the toggle target is the
+    # player on a prop, else the priced side's team. Sets
+    # persist beside the snapshot and survive cold starts.
+    def _follow_target(mkt):
+        if mkt.get("player"):
+            return ("players", mkt["player"])
+        side = mkt.get("side")
+        if side not in ("home", "away"):
+            side = "home"
+        return ("teams", team_name(mkt, side))
+
+    def _card_follow(mkt):
+        kind, name = _follow_target(mkt)
+        fol = state["follows"]
+        cur = list(fol.get(kind) or [])
+        if name in cur:
+            cur.remove(name)
+        else:
+            cur.append(name)
+        fol[kind] = cur
+        state["follows"] = fol
+        save_follows(fol)
+
+    def _card_is_followed(mkt):
+        kind, name = _follow_target(mkt)
+        return name in (state["follows"].get(kind) or [])
+
+    def _refresh_board_extras():
+        # BUILD 61 (§7 + §8b): stale-line badges and the
+        # follow alert strip, recomputed from the pull
+        # history on file whenever a pull/pricing pass
+        # completes. Failures land nowhere — the board
+        # simply renders without them.
+        try:
+            records = history_store._read_records(
+                history_store_dir())
+            state["stale_badges"] = \
+                stale_badges_for_records(records)
+            mkts = (state["slate"] or {}).get("markets", [])
+            by_key = {}
+            for _m, _v in zip(mkts, state["verdicts"] or []):
+                by_key[history_store.market_key(_m)] = _v
+            state["follow_alerts"] = followed_alert_lines(
+                records, state["follows"], mkts, by_key)
+        except Exception:
+            pass
+
+    def _norm_name(s):
+        return "".join(ch for ch in str(s or "").lower()
+                       if ch.isalnum())
+
+    def _refresh_live_probs():
+        # BUILD 61 (§6): live probabilities for the board's
+        # in-progress games, keyed by the slate's own
+        # (sport, home, away) names. The pregame anchor is
+        # the home moneyline verdict's p; a game with no
+        # priced pregame anchor or no defensible margin SD
+        # simply gets no live number.
+        games = state.get("live_games") or []
+        if not games:
+            state["live_probs"] = {}
+            return
+        mkts = (state["slate"] or {}).get("markets", [])
+        verdicts = state.get("verdicts") or []
+        anchors = {}
+        pairs = {}
+        for _m, _v in zip(mkts, verdicts):
+            if _m.get("market") == "moneyline" \
+                    and _m.get("side") == "home" \
+                    and (_v or {}).get("p") is not None:
+                anchors[(_norm_name(team_name(_m, "home")),
+                         _norm_name(team_name(_m, "away")))] \
+                    = _v["p"]
+            pairs.setdefault(
+                (_norm_name(team_name(_m, "home")),
+                 _norm_name(team_name(_m, "away"))),
+                (_m.get("sport"), team_name(_m, "home"),
+                 team_name(_m, "away")))
+        out = {}
+        for g in games:
+            league = _DEEP_SPORT_LEAGUES.get(g.get("league"))
+            if league is None:
+                continue
+            key = (_norm_name((g.get("home") or {}).get("name")),
+                   _norm_name((g.get("away") or {}).get("name")))
+            p_pre = anchors.get(key)
+            pair = pairs.get(key)
+            if p_pre is None or pair is None:
+                continue
+            res = live_probability_for(g, league, p_pre)
+            if res is None:
+                continue
+            out[pair] = {"p_home": res["p_home"],
+                         "p_tie": res.get("p_tie", 0.0),
+                         "p_pregame": p_pre, "game": g}
+        state["live_probs"] = out
+
+    def _live_refresh_worker():
+        # BUILD 61 (§6): today's in-progress games for the
+        # leagues on the standing board, fetched off-thread;
+        # the board re-renders with live numbers when they
+        # land. A failed fetch keeps the last live state.
+        try:
+            sports = {(m.get("sport"))
+                      for m in (state["slate"] or {}).get(
+                          "markets", [])}
+            leagues = sorted({lg for sp, lg in
+                              _DEEP_SPORT_LEAGUES.items()
+                              if sp in sports})
+            if not leagues:
+                return
+            today = datetime.now(
+                history_store.DETROIT).date()
+            games = []
+            for lg in leagues:
+                try:
+                    games.extend(
+                        results_feed.fetch_live_day(lg, today))
+                except results_feed.ResultsFeedError:
+                    pass
+            state["live_games"] = games
+            _refresh_live_probs()
+            if state.get("view") == "board":
+                with _UPDATE_LOCK:
+                    render_cards()
+                    page.update()
+        except Exception:
+            pass
 
     bind_card_hooks(
         refresh=lambda: show(state["view"]),
@@ -10403,7 +10950,9 @@ def main(page: ft.Page):
         open_url=_open_card_url,
         add_leg=_card_add_leg,
         is_leg=lambda mkt: any(
-            m is mkt for m, _v in state["parlay_legs"]))
+            m is mkt for m, _v in state["parlay_legs"]),
+        follow=_card_follow,
+        is_followed=_card_is_followed)
 
     def _selection_from_3d(sel):
         # BUILD 60 (Item 5): a market selection posted by an
@@ -11678,6 +12227,8 @@ def main(page: ft.Page):
                 render_stage()
             elif name == "stocks":
                 render_stocks()
+            elif name == "brief":
+                render_brief()
             elif name == "more":
                 render_more()
             elif name == "terms":
@@ -11801,7 +12352,22 @@ def main(page: ft.Page):
                 search_field,
                 filter_chip_row])),
         cards_list]
-    cards_view.controls = _board_controls
+    # BUILD 61 (§8f): two-pane on wide layouts — the board
+    # left, the open card's depth right. The pane is filled
+    # by render_cards' finish step and only shows at the
+    # wide breakpoint; below it the board is the single
+    # column it has always been (inline expansion stands).
+    detail_pane = ft.Column(spacing=6, visible=False)
+    uni_search_results = ft.Column(spacing=4)
+    cards_view.controls = [ft.Row(
+        spacing=10, vertical_alignment=ft.CrossAxisAlignment.START,
+        controls=[
+            ft.Column(spacing=8, expand=3,
+                      controls=_board_controls[:1]
+                      + [uni_search_results]
+                      + _board_controls[1:]),
+            ft.Column(spacing=6, expand=2,
+                      controls=[detail_pane])])]
     board_view.controls = [
         screen_title("Board",
                      "Every checked market on the current pull."),
@@ -11831,6 +12397,8 @@ def main(page: ft.Page):
                          label="More"),
             nav_dest_cls(icon=ft.Icons.SHOW_CHART,
                          label="Stocks"),
+            nav_dest_cls(icon=ft.Icons.WB_SUNNY,
+                         label="Brief"),
         ]
         page.navigation_bar = nav_bar_cls(
             selected_index=0, on_change=on_nav,
@@ -11858,6 +12426,9 @@ def main(page: ft.Page):
             pressify(ft.OutlinedButton(
                 "Stocks",
                 on_click=lambda _e: show("stocks")), sound="tick"),
+            pressify(ft.OutlinedButton(
+                "Brief",
+                on_click=lambda _e: show("brief")), sound="tick"),
         ]))
 
     # v12.1 QoL: back-to-top on the Board. Flet 1.0.4's board is
@@ -11896,6 +12467,11 @@ def main(page: ft.Page):
     if state["slate"]:
         status.value = "Pricing the last pull…"
     page.update()
+    # BUILD 61 (§1): first paint just happened — the shell
+    # (header, nav, board frame) is on screen. Measured on
+    # this device from process start.
+    _BOOT_TIMINGS.setdefault(
+        "first_paint", round(time.monotonic() - _BOOT_T0, 3))
     page.run_thread(_boot_worker)
 
     # ---- v12 startup: splash + auto-pull (real entry only) --
