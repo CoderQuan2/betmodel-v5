@@ -1659,21 +1659,30 @@ def _league_fit_depth(league: str) -> dict:
     return out
 
 
-def interval_for(mkt, verdict, hist) -> dict | None:
+def interval_for(mkt, verdict, hist, depth_cache=None) -> dict | None:
     """§5: the Wilson probability interval for one priced
     verdict, with its depth assembled at the pricing call
     site: league fit n (fit file), form/venue counts = the
     smaller side's played counts from the history funnel,
     h2h played. No counts at all ⇒ n_eff 0, the honest
-    full-width interval."""
+    full-width interval. The interval rides BESIDE the
+    verdict (the session's parallel intervals list, merged
+    into the UI's copies at render hand-off) — never inside
+    the verdict dict itself, whose equality with a fresh
+    engine pass is the fingerprint cache's law."""
     p = (verdict or {}).get("p")
     if p is None:
         return None
     league = _DEEP_SPORT_LEAGUES.get(mkt.get("sport"),
                                       mkt.get("sport"))
     depth = {}
-    depth.update({k: v for k, v in
-                  _league_fit_depth(league).items()
+    if depth_cache is not None and league in depth_cache:
+        fit_depth = depth_cache[league]
+    else:
+        fit_depth = _league_fit_depth(league)
+        if depth_cache is not None:
+            depth_cache[league] = fit_depth
+    depth.update({k: v for k, v in fit_depth.items()
                   if k == "league_fit_n"})
     if hist:
         home = hist.get("home") or {}
@@ -3749,6 +3758,11 @@ def _pricing_session(markets: list, slate: dict,
             # memo (§2), both loaded ONCE per session.
             "lean": lean_weights_map(),
             "player_memo": {},
+            # BUILD 61 (§5): per-market intervals, parallel
+            # to "verdicts" (see interval_for's contract),
+            # plus the per-league fit-depth cache.
+            "intervals": [None] * len(markets),
+            "fit_depth": {},
             "previous_cache": previous_cache or {},
             "verdicts": [None] * len(markets),
             "cache": {}, "next": 0}
@@ -3814,14 +3828,6 @@ def _price_session_slice(session: dict,
         if v is None:
             v = b5.run_checker(mkt_run, session["ctx"])
             if v["state"] == "PRICED" and v["p"] is not None:
-                # BUILD 61 (§5): the uncertainty interval,
-                # assembled here at the pricing call site
-                # (fit depth + this market's history funnel
-                # counts) and attached to the verdict payload
-                # the card renders.
-                _iv = interval_for(mkt, v, hist)
-                if _iv is not None:
-                    v["interval"] = _iv
                 lane = b5._lane_for(mkt)
                 v["cal_tag"] = b5.calibration_tag(
                     lane, session["card"])
@@ -3833,8 +3839,31 @@ def _price_session_slice(session: dict,
                         mkt["price"])
         session["cache"][key] = v
         session["verdicts"][i] = v
+        # BUILD 61 (§5): the interval for this market,
+        # assembled at the pricing call site and kept in the
+        # session's parallel list (verdict dicts stay pure).
+        if v.get("state") == "PRICED" and v.get("p") is not None:
+            session["intervals"][i] = interval_for(
+                mkt, v, hist, session["fit_depth"])
     session["next"] = end
     return end >= len(markets)
+
+
+def verdicts_with_intervals(verdicts, intervals):
+    """The UI hand-off (§5): copies of the verdicts carrying
+    their session intervals under "interval" for the card
+    payload. Verdicts without an interval pass through as
+    the same object; the session's own verdict dicts are
+    never mutated."""
+    if not intervals or not any(intervals):
+        return list(verdicts)
+    out = []
+    for i, v in enumerate(verdicts):
+        iv = intervals[i] if i < len(intervals) else None
+        if iv is not None and isinstance(v, dict):
+            v = {**v, "interval": iv}
+        out.append(v)
+    return out
 
 
 def _session_verdicts(session: dict) -> list:
@@ -3857,7 +3886,14 @@ def _price_markets_cached(markets: list, slate: dict,
     The returned cache contains only this slate's entries."""
     session = _pricing_session(markets, slate, previous_cache)
     _price_session_slice(session)
+    _LAST_SESSION["intervals"] = session["intervals"]
     return list(session["verdicts"]), session["cache"]
+
+
+#: The most recent pricing session's parallel intervals
+#: (§5), for callers that priced through
+#: _price_markets_cached and hand verdicts to the UI.
+_LAST_SESSION: dict = {"intervals": None}
 
 
 # ------------------------------------------------------------------
@@ -7267,14 +7303,16 @@ def main(page: ft.Page):
                     markets, rec, state.get("verdict_cache"))
                 state["_pricing_session"] = session
             _price_session_slice(session)
-            state["verdicts"] = list(session["verdicts"])
+            state["verdicts"] = verdicts_with_intervals(
+                session["verdicts"], session["intervals"])
             state["verdict_cache"] = session["cache"]
             state["pricing_complete"] = True
             return state["verdicts"]
         verdicts, cache = _price_markets_cached(
             rec.get("markets", []), rec,
             state.get("verdict_cache"))
-        state["verdicts"] = verdicts
+        state["verdicts"] = verdicts_with_intervals(
+            verdicts, _LAST_SESSION.get("intervals"))
         state["verdict_cache"] = cache
         state["pricing_complete"] = True
         return state["verdicts"]
@@ -8282,7 +8320,9 @@ def main(page: ft.Page):
                 state["_pricing_session"] = session
                 state["_boot_pricing"] = True
                 _price_session_slice(session, PRICING_CHUNK)
-                state["verdicts"] = _session_verdicts(session)
+                state["verdicts"] = verdicts_with_intervals(
+                    _session_verdicts(session),
+                    session["intervals"])
                 state["verdict_cache"] = session["cache"]
                 state["pricing_complete"] = (
                     session["next"] >= len(session["markets"]))
@@ -8294,12 +8334,14 @@ def main(page: ft.Page):
                 refresh_stamp()
                 while session["next"] < len(session["markets"]):
                     _price_session_slice(session, PRICING_CHUNK)
-                    state["verdicts"] = _session_verdicts(
-                        session)
+                    state["verdicts"] = verdicts_with_intervals(
+                        _session_verdicts(session),
+                        session["intervals"])
                     state["verdict_cache"] = session["cache"]
                 state["pricing_complete"] = True
                 state["_boot_pricing"] = False
-                state["verdicts"] = list(session["verdicts"])
+                state["verdicts"] = verdicts_with_intervals(
+                    session["verdicts"], session["intervals"])
                 state["golden_count"] = _golden_count()
                 refresh_slip_badge()
                 if status.value == "Pricing the last pull…":
