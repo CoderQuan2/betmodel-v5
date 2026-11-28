@@ -181,6 +181,9 @@ import history_store  # the 3D pull-history recorder (bundled module)
 import verdict_ledger  # the verdict-and-outcome ledger (bundled, 13.4.0)
 import deep_history  # the settled-results archive (bundled, BUILD 60)
 import results_feed  # the ESPN settled-results feed (bundled, BUILD 60)
+import player_feed  # the ESPN player gamelog feed (bundled, BUILD 61)
+import pricing_insights  # pure buff math: intervals, shrinkage, live, stale (BUILD 61)
+import self_grade  # self-grading: tuned lean weights, calibration, CLV (BUILD 61)
 import flet as ft
 
 # ------------------------------------------------------------------
@@ -1118,26 +1121,55 @@ def seed_deep_history_if_empty() -> dict:
     Returns {"seeded": n_files} for the caller's log line."""
     out = {"seeded": 0}
     try:
+        import shutil
         root = deep_history_root()
-        cov = deep_history.coverage(root)
-        if (cov.get("total") or {}).get("games"):
-            return out
         src = os.path.join(BUNDLED_DATA_DIR,
                            deep_history.DEEP_DIRNAME)
-        if not os.path.isdir(src):
-            return out
-        names = [f for f in sorted(os.listdir(src))
-                 if f.endswith(".jsonl")]
-        if not names:
-            return out
         dst = os.path.join(root, deep_history.DEEP_DIRNAME)
-        os.makedirs(dst, exist_ok=True)
-        import shutil
-        for name in names + [deep_history.TEAMS_FILENAME]:
-            s = os.path.join(src, name)
-            if os.path.isfile(s):
-                shutil.copyfile(s, os.path.join(dst, name))
-                out["seeded"] += 1
+        cov = deep_history.coverage(root)
+        if not (cov.get("total") or {}).get("games"):
+            if os.path.isdir(src):
+                names = [f for f in sorted(os.listdir(src))
+                         if f.endswith(".jsonl")]
+                if names:
+                    os.makedirs(dst, exist_ok=True)
+                    for name in names + [deep_history.TEAMS_FILENAME]:
+                        s = os.path.join(src, name)
+                        if os.path.isfile(s):
+                            shutil.copyfile(
+                                s, os.path.join(dst, name))
+                            out["seeded"] += 1
+        # BUILD 61 (§2): the player layer seeds on the same
+        # first-run law — copy the bundled player game logs
+        # (data/deep-history/players/*.jsonl) and the athlete
+        # alias table (players.json) whenever the on-device
+        # player store is empty, independently of the team
+        # store's state (a device seeded at Build 60 has team
+        # games but no player logs).
+        try:
+            pcov = deep_history.player_coverage(root)
+            if not (pcov.get("total") or {}).get("games"):
+                psrc = os.path.join(src, deep_history.PLAYERS_DIRNAME)
+                if os.path.isdir(psrc):
+                    pdst = os.path.join(
+                        dst, deep_history.PLAYERS_DIRNAME)
+                    os.makedirs(pdst, exist_ok=True)
+                    for name in sorted(os.listdir(psrc)):
+                        if name.endswith(".jsonl"):
+                            shutil.copyfile(
+                                os.path.join(psrc, name),
+                                os.path.join(pdst, name))
+                            out["seeded"] += 1
+                    palias = os.path.join(
+                        src, deep_history.PLAYERS_FILENAME)
+                    if os.path.isfile(palias):
+                        shutil.copyfile(
+                            palias, os.path.join(
+                                dst, deep_history.PLAYERS_FILENAME))
+                        out["seeded"] += 1
+        except Exception as exc:
+            _DEEP_HEALTH["last_error"] = (
+                f"seed players: {type(exc).__name__}: {exc}")
     except Exception as exc:
         _DEEP_HEALTH["last_error"] = (
             f"seed: {type(exc).__name__}: {exc}")
@@ -1346,7 +1378,17 @@ def settle_ledger_from_deep_history() -> dict:
             outcome = _deep_outcome(entry, game, home_id,
                                     away_id)
             if outcome is not None:
-                settle.append({"key": key, "outcome": outcome})
+                row = {"key": key, "outcome": outcome}
+                # BUILD 61 (§4): pass the explicit closing
+                # price when the latest pull on file prices
+                # this market — that pull is the last market
+                # sighting before the game settled. When it
+                # does not, no close is faked here: the
+                # ledger's own last-sighting fallback applies.
+                _cp = _latest_pull_prices().get(key)
+                if _cp is not None:
+                    row["closing_price"] = _cp
+                settle.append(row)
         if settle:
             res = verdict_ledger.settle_outcomes(
                 verdict_ledger_dir(), settle,
@@ -1355,10 +1397,635 @@ def settle_ledger_from_deep_history() -> dict:
                     timespec="seconds"))
             out.update(res)
             _DEEP_HEALTH["settled"] += res.get("settled", 0)
+            # BUILD 61 (§3): the settle join completing is
+            # the tuning moment — run one self-grade pass so
+            # adjustments (or the surfaced no-adjustment
+            # reasons) land in the ledger for the
+            # calibration surface to display.
+            try:
+                decisions = self_grade.tune_all(
+                    verdict_ledger_dir(),
+                    at=datetime.now(
+                        history_store.DETROIT).isoformat(
+                        timespec="seconds"))
+                _DEEP_HEALTH["tuning"] = {
+                    lg: d.get("reason") for lg, d in
+                    (decisions or {}).items()}
+                out["tuning"] = decisions
+            except Exception as exc:
+                _DEEP_HEALTH["last_error"] = (
+                    f"tune: {type(exc).__name__}: {exc}")
     except Exception as exc:
         _DEEP_HEALTH["last_error"] = (
             f"settle: {type(exc).__name__}: {exc}")
     return out
+
+
+def _latest_pull_prices() -> dict:
+    """The latest pull-history record's prices by market
+    key — the settle join's explicit closing-price source
+    (§4). {} when no pull is on file."""
+    try:
+        records = history_store._read_records(history_store_dir())
+        if not records:
+            return {}
+        last = records[-1]
+        return {m["key"]: m["price"]
+                for m in last.get("markets") or []
+                if m.get("price") is not None}
+    except Exception:
+        return {}
+
+
+# ==================================================================
+# BUILD 61 — integration wave helpers. Everything below is
+# composition: the math lives in pricing_insights / self_grade /
+# the engine; this layer wires the committed wave-1 APIs into
+# the boot path, the pricing session, the cards and the ledger.
+# ==================================================================
+
+#: Process-start monotonic stamp (module import is the first
+#: thing the app process does) — the boot report's zero point.
+_BOOT_T0 = time.monotonic()
+
+#: BUILD 61 (§8b): a "hard move" on a followed side — implied
+#: probability points between the last two pulls at or above
+#: which the board-open alert strip names the move.
+HARD_MOVE_PTS = 3.0
+
+#: BUILD 61 (§8e): the slip undo stack's depth (a stack, not
+#: one level — every add/remove pushes, Undo pops).
+SLIP_UNDO_LIMIT = 20
+
+
+# ---------------- §1: the on-device boot / self report ----------
+
+def boot_report_path() -> str:
+    return os.path.join(storage_dir(), f"{INTERNAL_ID}-boot-report.json")
+
+
+def _tz_resolution_line() -> str:
+    """The timezone-database resolution result, measured on
+    this device at report time: the IANA database must
+    resolve America/Detroit (the app's settle timezone)."""
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo("America/Detroit")
+        return "America/Detroit resolves (IANA tz database present)"
+    except Exception as exc:
+        return (f"America/Detroit FAILED to resolve "
+                f"({type(exc).__name__}) — settle times fall back "
+                f"to the bundled tzdata path")
+
+
+def collect_boot_report(timings: dict | None = None) -> dict:
+    """The on-device self-report (§1): what THIS device
+    actually loaded and measured. Every timing is a real
+    monotonic measurement taken on this device and is
+    labelled "measured on this device"; nothing from any
+    off-device simulation is ever written here."""
+    timings = timings or {}
+    try:
+        fit = {"present": len(FIT_STATUS.get("present") or []),
+               "expected": len(FIT_STATUS.get("expected") or []),
+               "missing": list(FIT_STATUS.get("missing") or [])}
+    except Exception:
+        fit = {"present": 0, "expected": 0, "missing": []}
+    return {
+        "kind": "on-device boot report",
+        "recorded_at": datetime.now(
+            history_store.DETROIT).isoformat(timespec="seconds"),
+        "app_version": APP_VERSION,
+        "build": BUILD_NUMBER,
+        "fit_inventory": fit,
+        "timings_s": {
+            "first_paint": timings.get("first_paint"),
+            "time_to_first_priced_board":
+                timings.get("first_priced_board"),
+        },
+        "timing_basis": ("measured on this device "
+                         "(monotonic clock, process start "
+                         "to the named milestone)"),
+        "python_version": sys.version.split()[0],
+        "timezone_database": _tz_resolution_line(),
+        "storage_dir": storage_dir(),
+        "history_store_dir": history_store_dir(),
+        "verdict_ledger_dir": verdict_ledger_dir(),
+        "deep_history_root": deep_history_root(),
+        "history_store_mechanism": (
+            "JSONL monthly files (pull-history, verdict-ledger "
+            "and deep-history stores)"),
+    }
+
+
+def save_boot_report(report: dict) -> None:
+    try:
+        with open(boot_report_path(), "w") as f:
+            json.dump(report, f)
+    except Exception:
+        pass
+
+
+def load_boot_report() -> dict | None:
+    try:
+        with open(boot_report_path()) as f:
+            rep = json.load(f)
+        return rep if isinstance(rep, dict) else None
+    except Exception:
+        return None
+
+
+def boot_report_lines(report: dict | None) -> list:
+    """The Dev screen's rendering of the persisted boot
+    report, plain words, measured values labelled."""
+    if not report:
+        return ["Boot report: none recorded yet on this device."]
+    lines = [f"Boot report (recorded {report.get('recorded_at')}"
+             f" — measured on this device):"]
+    fit = report.get("fit_inventory") or {}
+    line = (f"fit inventory loaded: {fit.get('present')} of "
+            f"{fit.get('expected')} league files")
+    if fit.get("missing"):
+        line += f" — missing: {', '.join(fit['missing'])}"
+    lines.append(line)
+    t = report.get("timings_s") or {}
+    for key, label in (("first_paint", "first paint"),
+                       ("time_to_first_priced_board",
+                        "time to first priced board")):
+        v = t.get(key)
+        lines.append(f"{label}: {v:.2f}s (measured)"
+                     if isinstance(v, (int, float))
+                     else f"{label}: not measured on the "
+                          f"recorded boot")
+    lines.append(f"Python: {report.get('python_version')}")
+    lines.append(f"timezone database: "
+                 f"{report.get('timezone_database')}")
+    lines.append(f"storage: {report.get('storage_dir')}")
+    lines.append(f"history store: "
+                 f"{report.get('history_store_mechanism')}")
+    return lines
+
+
+# ---------------- §2/§3: pricing-session composition ------------
+
+def _market_before_date(mkt, slate) -> str:
+    """The settled-history cutoff for one market: its event
+    date (Detroit), else the slate's pull date, else today —
+    the _deep_history_for convention, factored out so the
+    player hook (§2) uses the identical rule."""
+    dt = _market_dt(mkt)
+    if dt is not None:
+        return dt.astimezone(
+            history_store.DETROIT).date().isoformat()
+    raw = (slate or {}).get("pulled_at")
+    if raw:
+        try:
+            return datetime.fromisoformat(
+                str(raw).replace("Z", "+00:00")).astimezone(
+                history_store.DETROIT).date().isoformat()
+        except ValueError:
+            pass
+    return datetime.now(history_store.DETROIT).date().isoformat()
+
+
+def _player_history_for(mkt, slate, memo: dict):
+    """§2(2): the deep-history player baseline for a
+    player-props market, or None (the market then prices
+    exactly as Build 60 — the engine seam only fires when
+    the market carries "player_history"). Memoized per
+    pricing session on (league, player, stat, before)."""
+    league = _DEEP_SPORT_LEAGUES.get(mkt.get("sport"))
+    player = mkt.get("player")
+    stat = mkt.get("stat")
+    if league is None or not player or not stat:
+        return None
+    before = _market_before_date(mkt, slate)
+    key = (league, player, stat, before)
+    if key not in memo:
+        try:
+            memo[key] = deep_history.player_history_for(
+                deep_history_root(), league, player, stat, before)
+        except Exception as exc:
+            _DEEP_HEALTH["last_error"] = (
+                f"player history: {type(exc).__name__}: {exc}")
+            memo[key] = None
+    return memo[key]
+
+
+def lean_weights_map() -> dict:
+    """§3: the effective lean weights per deep-history
+    league, from self_grade.current_weights — the restore
+    switch (FORCE_BUILD60_WEIGHTS) is honored inside
+    current_weights itself. {league: current_weights dict}.
+    Read once per pricing session."""
+    out = {}
+    for league in sorted(set(_DEEP_SPORT_LEAGUES.values())):
+        try:
+            out[league] = self_grade.current_weights(
+                verdict_ledger_dir(), league)
+        except Exception:
+            out[league] = {"weights": dict(
+                self_grade.BUILD60_WEIGHTS),
+                "cap": self_grade.BUILD60_CAP, "mode": "build60"}
+    return out
+
+
+# ---------------- §5: uncertainty intervals ----------------------
+
+_FIT_LOADERS = {"nba": "load_nba", "mlb": "load_mlb"}
+
+
+def _league_fit_depth(league: str) -> dict:
+    """Depth counts from the league's fit file: margin_map.n,
+    else backtest.n, plus margin_map.sd when the fit carries
+    one. {} when the league has no readable fit on this
+    device — the interval then leans on history counts only."""
+    name = _FIT_LOADERS.get(league)
+    if name is None:
+        return {}
+    try:
+        fit = getattr(b5, name)() or {}
+    except Exception:
+        return {}
+    out = {}
+    mm = fit.get("margin_map") or {}
+    if isinstance(mm.get("n"), (int, float)):
+        out["league_fit_n"] = int(mm["n"])
+    elif isinstance((fit.get("backtest") or {}).get("n"),
+                    (int, float)):
+        out["league_fit_n"] = int(fit["backtest"]["n"])
+    if isinstance(mm.get("sd"), (int, float)):
+        out["margin_sd"] = float(mm["sd"])
+    return out
+
+
+def interval_for(mkt, verdict, hist) -> dict | None:
+    """§5: the Wilson probability interval for one priced
+    verdict, with its depth assembled at the pricing call
+    site: league fit n (fit file), form/venue counts = the
+    smaller side's played counts from the history funnel,
+    h2h played. No counts at all ⇒ n_eff 0, the honest
+    full-width interval."""
+    p = (verdict or {}).get("p")
+    if p is None:
+        return None
+    league = _DEEP_SPORT_LEAGUES.get(mkt.get("sport"),
+                                      mkt.get("sport"))
+    depth = {}
+    depth.update({k: v for k, v in
+                  _league_fit_depth(league).items()
+                  if k == "league_fit_n"})
+    if hist:
+        home = hist.get("home") or {}
+        away = hist.get("away") or {}
+        depth["form_n"] = min(home.get("played", 0) or 0,
+                              away.get("played", 0) or 0)
+        depth["venue_n"] = min(home.get("home_played", 0) or 0,
+                               away.get("away_played", 0) or 0)
+        depth["h2h_n"] = (hist.get("h2h") or {}).get(
+            "played", 0) or 0
+    try:
+        return pricing_insights.probability_interval(p, depth)
+    except Exception:
+        return None
+
+
+def interval_text(interval) -> str | None:
+    """The card's plain-words interval line: a compact range
+    when the history bounds the price, the honest sentence
+    when it does not."""
+    if not interval:
+        return None
+    if not interval.get("n_eff"):
+        return ("not enough history to bound this price "
+                "(no settled sample behind it)")
+    return (f"likely range {interval['low'] * 100:.0f}–"
+            f"{interval['high'] * 100:.0f}% "
+            f"(from {interval['n_eff']} settled games)")
+
+
+# ---------------- §6: live repricing -----------------------------
+
+_MARGIN_SD_CACHE: dict = {}
+_MARGIN_SD_INFO: dict = {}
+
+
+def margin_sd_for(league: str):
+    """The full-game final-margin SD for live repricing, by
+    league, with its source recorded in _MARGIN_SD_INFO:
+    NBA — the fit file's margin_map.sd; NFL — the engine's
+    NFL_MARGIN_SD constant; MLB / NHL — computed at runtime
+    from the deep-history settled scores on this device
+    (sample SD of home-minus-away margins, >= 30 games) and
+    cached. None when no defensible SD exists — the live
+    function then refuses and the card shows no live number."""
+    if league in _MARGIN_SD_CACHE:
+        return _MARGIN_SD_CACHE[league]
+    sd = None
+    source = None
+    if league == "nfl":
+        sd, source = float(b5.NFL_MARGIN_SD), "engine NFL_MARGIN_SD"
+    elif league == "nba":
+        d = _league_fit_depth("nba")
+        if d.get("margin_sd"):
+            sd, source = d["margin_sd"], "NBA fit margin_map.sd"
+    elif league in ("mlb", "nhl"):
+        try:
+            results = deep_history.load_results(
+                deep_history_root(), league)
+            margins = [r["home_score"] - r["away_score"]
+                       for r in results
+                       if isinstance(r.get("home_score"), int)
+                       and isinstance(r.get("away_score"), int)]
+            if len(margins) >= 30:
+                mean = sum(margins) / len(margins)
+                var = sum((m - mean) ** 2 for m in margins) \
+                    / (len(margins) - 1)
+                sd = var ** 0.5
+                source = (f"deep-history settled {league} "
+                          f"margins, n={len(margins)}")
+        except Exception:
+            sd = None
+    _MARGIN_SD_CACHE[league] = sd
+    _MARGIN_SD_INFO[league] = {"sd": sd, "source": source}
+    return sd
+
+
+def live_probability_for(live_game: dict, league: str,
+                         pregame_p_home):
+    """§6: live win probability for one in-progress game, or
+    None when the math refuses (no SD, no clock reading, no
+    pregame anchor) — absence, per the refusal design."""
+    if live_game.get("units_remaining") is None \
+            or pregame_p_home is None:
+        return None
+    sd = margin_sd_for(league)
+    if sd is None:
+        return None
+    out = pricing_insights.live_win_probability(
+        {"sport": league, "margin_sd": sd,
+         "pregame_p_home": pregame_p_home},
+        live_game["home_score"], live_game["away_score"],
+        live_game["units_remaining"])
+    if isinstance(out, tuple) or out is None:
+        return None
+    return out
+
+
+# ---------------- §7: stale-line badges --------------------------
+
+def stale_badges_for_records(records) -> dict:
+    """§7: per-market stale-line evidence from pull-history
+    records (history_store's shaped shape). Peers: per pull
+    stamp, the median implied probability across the OTHER
+    markets sharing the market's (sport, market type). Only
+    flagged markets are returned: {market key: detect dict}.
+    """
+    import statistics as _stats
+    series: dict = {}
+    groups: dict = {}
+    for rec in records or []:
+        stamp = rec.get("pulled_at")
+        for m in rec.get("markets") or []:
+            if m.get("price") is None or not stamp:
+                continue
+            series.setdefault(m["key"], []).append(
+                {"ts": stamp, "price": m["price"]})
+            groups.setdefault(
+                (m.get("sport"), m.get("market")), []).append(m)
+    peer_series: dict = {}
+    for (sport, mtype), ms in groups.items():
+        # per-stamp medians rebuilt from the records directly
+        per_stamp: dict = {}
+        for rec in records or []:
+            stamp = rec.get("pulled_at")
+            vals = []
+            for m in rec.get("markets") or []:
+                if (m.get("sport"), m.get("market")) == (sport, mtype) \
+                        and m.get("price") is not None:
+                    q = history_store.implied_prob(m["price"])
+                    if q is not None:
+                        vals.append(q)
+            if vals:
+                per_stamp[stamp] = _stats.median(vals)
+        peer_series[(sport, mtype)] = [
+            {"ts": ts, "implied": q}
+            for ts, q in sorted(per_stamp.items()) if ts]
+    out = {}
+    meta = {}
+    for rec in records or []:
+        for m in rec.get("markets") or []:
+            meta[m["key"]] = (m.get("sport"), m.get("market"))
+    for key, pulls in series.items():
+        if len(pulls) < 4:
+            continue
+        peers = peer_series.get(meta.get(key)) or []
+        try:
+            det = pricing_insights.detect_stale_line(pulls, peers)
+        except Exception:
+            continue
+        if det.get("stale"):
+            out[key] = det
+    return out
+
+
+# ---------------- §4: calibration surface ------------------------
+
+def calibration_surface_data() -> dict:
+    """§4: the G4 panel's self-grading bundle — calibration
+    buckets with n and thin flags, coverage (realized vs
+    stated), the CLV table with its without-CLV honesty
+    count, current weights + mode, the latest tuning
+    decisions' reasons, and plain-words league summaries.
+    "gate" is "UNBUILT-DATA" when no graded outcomes exist
+    (the panel then keeps its verbatim gate text)."""
+    try:
+        report = self_grade.self_grade_report(verdict_ledger_dir())
+    except Exception as exc:
+        return {"gate": "UNBUILT-DATA",
+                "error": f"{type(exc).__name__}: {exc}"}
+    entries = []
+    try:
+        entries = verdict_ledger.graded_outcomes(
+            verdict_ledger_dir())
+    except Exception:
+        entries = []
+    if not entries:
+        report = dict(report)
+        report["gate"] = "UNBUILT-DATA"
+        return report
+    report = dict(report)
+    report["gate"] = None
+    report["coverage"] = [
+        {"league": g["league"], "market": g["market"],
+         "n": g["n"], "stated": g["mean_p"],
+         "realized": g["realized"], "thin": g["thin"]}
+        for g in (report.get("calibration") or {}).get(
+            "groups") or []]
+    return report
+
+
+# ---------------- §8: follows, UI state, search, brief -----------
+
+def follows_path() -> str:
+    return os.path.join(storage_dir(), f"{INTERNAL_ID}-follows.json")
+
+
+def load_follows() -> dict:
+    try:
+        with open(follows_path()) as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            return {"teams": list(d.get("teams") or []),
+                    "players": list(d.get("players") or [])}
+    except Exception:
+        pass
+    return {"teams": [], "players": []}
+
+
+def save_follows(follows: dict) -> None:
+    try:
+        with open(follows_path(), "w") as f:
+            json.dump(follows, f)
+    except Exception:
+        pass
+
+
+def followed_alert_lines(records, follows, slate_markets=None,
+                         verdicts_by_key=None) -> list:
+    """§8b: the board-open alert strip's lines — hard price
+    moves (>= HARD_MOVE_PTS implied points between the last
+    two pulls on file) and BET NOW verdicts on followed
+    sides, since the previous pull. Follow identity (team /
+    player names) comes from the standing slate's markets —
+    pull-history records carry keys and prices, not names —
+    joined by market key."""
+    teams = set(follows.get("teams") or [])
+    players = set(follows.get("players") or [])
+    if not teams and not players:
+        return []
+    recs = [r for r in (records or []) if r.get("markets")]
+    if not recs:
+        return []
+    by_key = {}
+    for m in slate_markets or []:
+        by_key[history_store.market_key(m)] = m
+
+    def _followed(key):
+        m = by_key.get(key)
+        if m is None:
+            return False
+        return (team_name(m, "home") in teams
+                or team_name(m, "away") in teams
+                or m.get("home") in teams
+                or m.get("away") in teams
+                or m.get("player") in players)
+
+    lines = []
+    last = {m["key"]: m for m in recs[-1].get("markets") or []}
+    prev = {}
+    if len(recs) >= 2:
+        prev = {m["key"]: m for m in recs[-2].get("markets") or []}
+    for key, m in last.items():
+        if not _followed(key):
+            continue
+        sm = by_key.get(key) or {}
+        label = (bet_name(sm, None)["slip_label"] if sm else key)
+        old = prev.get(key)
+        if old is not None and old.get("price") is not None \
+                and m.get("price") is not None:
+            qo = history_store.implied_prob(old["price"])
+            qn = history_store.implied_prob(m["price"])
+            if qo is not None and qn is not None:
+                move = (qn - qo) * 100.0
+                if abs(move) >= HARD_MOVE_PTS:
+                    lines.append(
+                        f"Followed: {label} moved {move:+.1f} "
+                        f"implied points since the last pull "
+                        f"({old['price']:+d} -> {m['price']:+d}).")
+        v = (verdicts_by_key or {}).get(key)
+        if v and "BET NOW" in str(v.get("verdict") or ""):
+            lines.append(f"Followed: {label} is a BET NOW "
+                         f"verdict on this pull.")
+    return lines
+
+
+def ui_state_path() -> str:
+    return os.path.join(storage_dir(), f"{INTERNAL_ID}-ui-state.json")
+
+
+def load_ui_state() -> dict:
+    try:
+        with open(ui_state_path()) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_ui_state(patch: dict) -> None:
+    """§8a: merge-persist the board's standing state (sport,
+    segment, filters, expanded card) across cold starts.
+    Scroll position is NOT in Flet 1.0.4's exposed state
+    (page-level scroll, no offset getter — see the back-to-top
+    note in main()); the expanded card is the restore anchor
+    that exists, and it is what is persisted."""
+    try:
+        cur = load_ui_state()
+        cur.update(patch or {})
+        with open(ui_state_path(), "w") as f:
+            json.dump(cur, f)
+    except Exception:
+        pass
+
+
+def search_universe(query: str, markets) -> list:
+    """§8d: one search over teams, players and markets across
+    sports. Returns up to 25 hits, each the market dict plus
+    a "match" line naming what matched; selection reuses the
+    build-60 selection resolver (the caller posts the hit's
+    market key through the same path as /api/selection)."""
+    q = (query or "").strip().lower()
+    if len(q) < 2:
+        return []
+    hits = []
+    for m in markets or []:
+        fields = [m.get("home"), m.get("away"), m.get("player"),
+                  m.get("market"), m.get("sport"),
+                  m.get("competition")]
+        hay = " ".join(str(x) for x in fields if x).lower()
+        if q in hay:
+            what = next((str(x) for x in
+                         (m.get("player"), m.get("home"),
+                          m.get("away"), m.get("market"))
+                         if x and q in str(x).lower()),
+                        m.get("market") or "")
+            hits.append({"market": m, "match": what,
+                         "key": history_store.market_key(m)})
+        if len(hits) >= 25:
+            break
+    return hits
+
+
+def morning_brief_data(slate, follows) -> dict:
+    """§8g: the morning brief's read-only distillation —
+    overnight ledger grading (the self-grade report),
+    today's followed teams' games from the standing slate,
+    and the day's strongest current edges (priced markets
+    ranked by edge points, from the standing board's own
+    numbers — no new math)."""
+    report = calibration_surface_data()
+    today = datetime.now(history_store.DETROIT).date().isoformat()
+    teams = set((follows or {}).get("teams") or [])
+    games = []
+    for m in (slate or {}).get("markets") or []:
+        if teams and (m.get("home") in teams
+                      or m.get("away") in teams):
+            games.append(m)
+    return {"date": today, "report": report,
+            "followed_games": games,
+            "adjustments": (report.get("adjustments") or {}),
+            "summaries": (report.get("summaries") or {})}
 
 
 # The slate the instrument server's /api/slate.json serves —
@@ -1968,14 +2635,28 @@ def history_payload(window, graph, event_id=None) -> dict:
                             m["outcome"] = oc
         except Exception:
             pass
+    series = history_store.shape_for(
+        graph, win["records"], event_id)
+    if graph == "g4":
+        # BUILD 61 (§4): the calibration surface rides the
+        # G4 payload — self-grading buckets with n and thin
+        # flags, coverage, the CLV table, current weights
+        # and plain-words summaries. The UNBUILT gate stands
+        # verbatim while no graded outcomes exist: the
+        # bundle then carries gate "UNBUILT-DATA" and the
+        # shaped series above is untouched.
+        try:
+            series = dict(series)
+            series["self_grade"] = calibration_surface_data()
+        except Exception:
+            pass
     return {"window": win["window"],
             "grain": win["grain"],
             "from": win["from"],
             "to": win["to"],
             "history_begins": win["history_begins"],
             "graph": graph,
-            "series": history_store.shape_for(
-                graph, win["records"], event_id)}
+            "series": series}
 
 
 def verdict_web_payload() -> dict:
@@ -3062,6 +3743,12 @@ def _pricing_session(markets: list, slate: dict,
             # index, loaded ONCE for the whole session (None
             # when the store is empty — enrichment off).
             "deep": _deep_session_data(),
+            # BUILD 61: the tuned lean weights per league
+            # (§3, self_grade.current_weights — restore
+            # switch honored inside) and the player-history
+            # memo (§2), both loaded ONCE per session.
+            "lean": lean_weights_map(),
+            "player_memo": {},
             "previous_cache": previous_cache or {},
             "verdicts": [None] * len(markets),
             "cache": {}, "next": 0}
@@ -3089,18 +3776,52 @@ def _price_session_slice(session: dict,
         # never be served from a cache keyed on the bare
         # market (or the reverse).
         mkt_run = mkt
+        hist = None
         if session.get("deep"):
             hist = _deep_history_for(session["deep"], mkt,
                                      session.get("slate"))
             if hist is not None:
                 mkt_run = dict(mkt)
                 mkt_run["history"] = hist
+                # BUILD 61 (§3): the league's tuned lean —
+                # effective weights + cap from
+                # self_grade.current_weights ride the copy;
+                # the engine's seam consumes them with
+                # sample-size shrinkage. Force-build60 mode
+                # returns the Build 60 weights here, and an
+                # empty history store means this block never
+                # runs at all — both golden paths stand.
+                _lg = _DEEP_SPORT_LEAGUES.get(mkt.get("sport"))
+                _lw = (session.get("lean") or {}).get(_lg)
+                if _lw:
+                    mkt_run["_lean_weights"] = _lw.get("weights")
+                    mkt_run["_lean_cap"] = _lw.get("cap")
+        if mkt.get("player"):
+            # BUILD 61 (§2): player-props markets carry their
+            # deep-history baseline when one resolves; None
+            # leaves the key unset and the engine's player
+            # seam stays dark (Build 60 behavior).
+            ph = _player_history_for(
+                mkt, session.get("slate"),
+                session.setdefault("player_memo", {}))
+            if ph is not None:
+                if mkt_run is mkt:
+                    mkt_run = dict(mkt)
+                mkt_run["player_history"] = ph
         key = _market_fingerprint(mkt_run, session["fit_stamp"],
                                   session["context_key"])
         v = session["previous_cache"].get(key)
         if v is None:
             v = b5.run_checker(mkt_run, session["ctx"])
             if v["state"] == "PRICED" and v["p"] is not None:
+                # BUILD 61 (§5): the uncertainty interval,
+                # assembled here at the pricing call site
+                # (fit depth + this market's history funnel
+                # counts) and attached to the verdict payload
+                # the card renders.
+                _iv = interval_for(mkt, v, hist)
+                if _iv is not None:
+                    v["interval"] = _iv
                 lane = b5._lane_for(mkt)
                 v["cal_tag"] = b5.calibration_tag(
                     lane, session["card"])
@@ -7667,6 +8388,45 @@ def main(page: ft.Page):
                 res = deep_history.record_results(root, haul)
                 _DEEP_HEALTH["recorded"] += res.get(
                     "recorded", 0)
+                # BUILD 61 (§2): the player top-up — for the
+                # games this haul just settled, discover the
+                # box-score athletes and record their game
+                # logs (all dedupe-safe). Bounded per run;
+                # failures land in _DEEP_HEALTH, never fatal.
+                try:
+                    _games = [g for g in haul
+                              if g.get("espn_id")][:40]
+                    for g in _games:
+                        _lg = g.get("league")
+                        try:
+                            _aths = player_feed \
+                                .fetch_summary_athletes(
+                                    _lg, g["espn_id"])
+                        except Exception:
+                            continue
+                        _seasons = player_feed.seasons_for_year(
+                            _lg, int(str(g.get("date"))[:4]))
+                        for _a in _aths[:30]:
+                            try:
+                                _logs = player_feed \
+                                    .fetch_player_history(
+                                        _lg, _a["athlete_id"],
+                                        _a.get("name"), _seasons)
+                            except Exception:
+                                continue
+                            if _logs:
+                                _pr = deep_history \
+                                    .record_player_logs(
+                                        root, _logs,
+                                        team_ids={
+                                            _a["athlete_id"]:
+                                            _a.get("team_id")})
+                                _DEEP_HEALTH["recorded"] += \
+                                    _pr.get("recorded", 0)
+                except Exception as exc:
+                    _DEEP_HEALTH["last_error"] = (
+                        f"player top-up: "
+                        f"{type(exc).__name__}: {exc}")
             _DEEP_HEALTH["last_run"] = datetime.now(
                 history_store.DETROIT).isoformat(
                 timespec="seconds")
