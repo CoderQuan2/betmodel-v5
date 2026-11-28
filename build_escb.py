@@ -112,7 +112,8 @@ def main():
     files = []
     blobs = {}
     for name in ("betmodel5.py", "main.py", "history_store.py",
-                 "verdict_ledger.py"):
+                 "verdict_ledger.py", "deep_history.py",
+                 "results_feed.py"):
         data = open(os.path.join(src, name), "rb").read()
         blobs[name] = data
         files.append({"name": name, "bytes": len(data), "sha256": sha(data)})
