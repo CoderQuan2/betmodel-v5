@@ -253,12 +253,27 @@ def fetch_summary_athletes(league, event_id):
 def fetch_player_history(league, athlete_id, athlete_name,
                          seasons):
     """One athlete's records across several ESPN seasons,
-    concatenated and date-sorted. A failed season raises
-    PlayerFeedError (the caller's policy decides whether
-    the athlete survives it)."""
+    concatenated and date-sorted. A single failed season is
+    SKIPPED, not fatal: ESPN 404s a season the athlete has
+    no log for (a pre-debut year, or the newest 'ending'
+    season before its log publishes), and that must not
+    sink the seasons that do exist — verified live
+    2026-11-28 (five NHL athletes each lost a whole history
+    to one 404 season under the old all-or-nothing rule).
+    PlayerFeedError is raised only when EVERY season
+    failed, so a genuinely unreachable athlete still names
+    itself."""
     out = []
+    failures = 0
     for season in seasons:
-        out.extend(fetch_gamelog(league, athlete_id,
-                                 athlete_name, season))
+        try:
+            out.extend(fetch_gamelog(league, athlete_id,
+                                     athlete_name, season))
+        except PlayerFeedError:
+            failures += 1
+    if seasons and failures == len(seasons):
+        raise PlayerFeedError(
+            "all {} seasons failed for {} {}".format(
+                len(seasons), league, athlete_name))
     out.sort(key=lambda r: (r["date"], r["espn_event_id"]))
     return out
