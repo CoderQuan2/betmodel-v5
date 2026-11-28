@@ -172,8 +172,12 @@ def main():
     import betmodel5 as b5
 
     # ---------- identity ----------
-    check("APP_VERSION is 13.5.0", app.APP_VERSION == "13.5.0")
-    check("BUILD_NUMBER is 60", app.BUILD_NUMBER == 60)
+    # build 61 re-pin (was 13.5.0 / build 60): the build-61
+    # release unification intentionally moved the release
+    # identity to 13.6.0 / build 61 — the checks still pin
+    # the EXACT strings, only the pinned values moved.
+    check("APP_VERSION is 13.6.0", app.APP_VERSION == "13.6.0")
+    check("BUILD_NUMBER is 61", app.BUILD_NUMBER == 61)
     check("DISPLAY_NAME is Scare Bets",
           app.DISPLAY_NAME == "Scare Bets")
     check("PUBLIC_NAME is Scare_Bets",
@@ -1701,11 +1705,14 @@ def main():
     _wf = open(os.path.join(
         HERE, ".github", "workflows", "build-apk.yml")).read()
     _req = open(os.path.join(HERE, "requirements.txt")).read()
-    check("v13.5 version unified: README release line",
-          "13.5.0 (build 60)" in _readme)
-    check("v13.5 version unified: workflow build args",
-          '--build-version "13.5.0"' in _wf
-          and '--build-number "60"' in _wf)
+    # build 61 re-pin (was v13.5): the release line and the
+    # workflow build args moved to 13.6.0 / build 61 with
+    # the build-61 unification — same exact-match substance.
+    check("v13.6 version unified: README release line",
+          "13.6.0 (build 61)" in _readme)
+    check("v13.6 version unified: workflow build args",
+          '--build-version "13.6.0"' in _wf
+          and '--build-number "61"' in _wf)
 
     # ---------- 13.4.1: the timezone fix ----------
     # The packaged Android Python ships no system timezone
@@ -4895,6 +4902,284 @@ print("KEYS", history_store.DETROIT.key,
               for _m in _h_mkts60)
           and app.settle_ledger_from_deep_history()
           .get("settled", 0) == 0)
+
+    # ---------- build 61 gate ----------
+    # Deterministic checks for the build-61 sections, in the
+    # harness's own style: no network, synthetic stores in
+    # temp dirs, hand-computed values where math is pinned.
+    import pricing_insights as _pi61
+    import self_grade as _sg61
+    import results_feed as _rf61
+
+    # (§1) boot report: structure + honest labeling. Every
+    # timing is a real monotonic measurement or None; the
+    # report persists to storage as JSON and reads back.
+    _rep61 = app.collect_boot_report(
+        {"first_paint": 1.25, "first_priced_board": 3.5})
+    check("build 61 boot report: structure — kind, recorded_at, "
+          "fit inventory, interpreter facts, storage paths, "
+          "store mechanism all present",
+          _rep61.get("kind") == "on-device boot report"
+          and bool(_rep61.get("recorded_at"))
+          and set(_rep61.get("fit_inventory") or {})
+          == {"present", "expected", "missing"}
+          and _rep61.get("python_version")
+          == sys.version.split()[0]
+          and "America/Detroit" in (
+              _rep61.get("timezone_database") or "")
+          and _rep61.get("storage_dir") == app.storage_dir()
+          and bool(_rep61.get("history_store_dir"))
+          and bool(_rep61.get("verdict_ledger_dir"))
+          and bool(_rep61.get("deep_history_root"))
+          and "JSONL" in (
+              _rep61.get("history_store_mechanism") or ""),
+          f"rep={_rep61}")
+    check("build 61 boot report: measured values labelled "
+          "measured, nothing simulated in the report",
+          _rep61["timings_s"] == {
+              "first_paint": 1.25,
+              "time_to_first_priced_board": 3.5}
+          and _rep61.get("timing_basis", "").startswith(
+              "measured on this device")
+          and "simulat" not in json.dumps(_rep61).lower())
+    app.save_boot_report(_rep61)
+    _rep61b = app.load_boot_report()
+    _lines61 = app.boot_report_lines(_rep61b)
+    check("build 61 boot report: persisted to storage as JSON "
+          "and read back with its timestamp; the Dev lines "
+          "label the timings measured",
+          _rep61b == _rep61
+          and any("measured" in ln for ln in _lines61)
+          and any((_rep61.get("recorded_at") or "") in ln
+                  for ln in _lines61)
+          and any("1.25s (measured)" in ln for ln in _lines61))
+    check("build 61 boot report: an unmeasured timing reads "
+          "as not measured, never as a number",
+          any("not measured" in ln for ln in
+              app.boot_report_lines(
+                  app.collect_boot_report({}))))
+
+    # (§8a) state restore round-trip: sport view + Show
+    # filter + segment + expanded cards persist and reload
+    # exactly (scroll has no Flet 1.0.4 getter — the expanded
+    # card is the restore anchor, per save_ui_state).
+    app.save_ui_state({"sport_view": "nfl", "show": "golden",
+                       "board_seg": "finds",
+                       "expanded": [["nfl", "DET", "GB"]]})
+    _ui61 = app.load_ui_state()
+    check("build 61 state restore: ui-state round-trip — "
+          "sport/filter/segment/expanded survive verbatim",
+          _ui61.get("sport_view") == "nfl"
+          and _ui61.get("show") == "golden"
+          and _ui61.get("board_seg") == "finds"
+          and _ui61.get("expanded") == [["nfl", "DET", "GB"]],
+          f"ui={_ui61}")
+    app.save_follows({"teams": ["Detroit Lions"],
+                      "players": ["J. Goff"]})
+    check("build 61 follows: follows round-trip through "
+          "storage",
+          app.load_follows() == {"teams": ["Detroit Lions"],
+                                 "players": ["J. Goff"]})
+
+    # (§8d) universal search resolves to the exact card: the
+    # hit's key IS the selection resolver's market key, and
+    # the pending-selection slot delivers it exactly once.
+    _sm61 = {"sport": "nba", "home": "Los Angeles Lakers",
+             "away": "Boston Celtics", "market": "moneyline",
+             "side": "home", "price": -110, "player": None}
+    _hits61 = app.search_universe("lakers", [_sm61])
+    _key61 = app.history_store.market_key(_sm61)
+    app._PENDING_SELECTION["sel"] = {
+        "market_key": _hits61[0]["key"] if _hits61 else None}
+    _taken61 = app._take_pending_selection()
+    check("build 61 search: 'lakers' resolves to the exact "
+          "card — hit key == the market's selection key, "
+          "delivered through the pending slot exactly once",
+          len(_hits61) == 1 and _hits61[0]["key"] == _key61
+          and _taken61 == {"market_key": _key61}
+          and app._take_pending_selection() is None,
+          f"hits={_hits61} taken={_taken61}")
+
+    # (§3) lean golden: with an EMPTY deep store and an EMPTY
+    # ledger (fresh storage root), the pricing session's
+    # verdicts are byte-identical to the verdicts the build
+    # 60 gate computed for the same fixture slate (_g_vs60),
+    # and the lean map reads exact build-60 weights, cap 3.0.
+    _env61 = os.environ.get("FLET_APP_STORAGE_DATA")
+    _fresh61 = tempfile.mkdtemp(prefix="betfi61-fresh-")
+    try:
+        os.environ["FLET_APP_STORAGE_DATA"] = _fresh61
+        _lw61 = app.lean_weights_map()
+        _vs61, _c61 = app._price_markets_cached(
+            _rec["markets"], _rec, {})
+        check("build 61 lean golden: empty store = build-60 "
+              "verdicts on the fixture slate (full-list "
+              "equality with the build 60 gate's own run)",
+              _vs61 == _g_vs60,
+              f"n={len(_vs61)} vs {len(_g_vs60)}")
+        check("build 61 lean: empty ledger reads exact "
+              "build-60 weights and the cap never exceeds 3.0",
+              bool(_lw61) and all(
+                  w.get("weights") == _sg61.BUILD60_WEIGHTS
+                  and w.get("cap") == 3.0
+                  and w.get("cap") <= 3.0
+                  for w in _lw61.values()),
+              f"lw={_lw61}")
+        # (§5) interval presence on priced cards: every
+        # PRICED verdict of the same session carries a
+        # parallel interval containing its p; no counts at
+        # all yields the honest full-width interval + wording.
+        _ivs61 = _LAST_SESSION.get("intervals") or []
+        _priced61 = [(v, iv) for v, iv in zip(_vs61, _ivs61)
+                     if v.get("state") == "PRICED"
+                     and v.get("p") is not None]
+        check("build 61 intervals: every priced verdict on "
+              "the fixture session carries an interval with "
+              "low <= p <= high",
+              bool(_priced61) and len(_ivs61) == len(_vs61)
+              and all(iv is not None
+                      and iv["low"] <= v["p"] <= iv["high"]
+                      for v, iv in _priced61),
+              f"priced={len(_priced61)} ivs={len(_ivs61)}")
+    finally:
+        if _env61 is None:
+            os.environ.pop("FLET_APP_STORAGE_DATA", None)
+        else:
+            os.environ["FLET_APP_STORAGE_DATA"] = _env61
+    _iv061 = _pi61.probability_interval(0.6, {})
+    check("build 61 intervals: no counts -> full-width "
+          "interval and the honest no-history wording",
+          _iv061["n_eff"] == 0 and _iv061["low"] == 0.0
+          and _iv061["high"] == 1.0
+          and "not enough history" in (
+              app.interval_text(_iv061) or ""))
+
+    # (§3/§4) loop bounds + CLV/coverage math on a synthetic
+    # ledger: 240 graded verdicts stated 0.90, realized 0.50.
+    _store61 = tempfile.mkdtemp(prefix="betfi61-grade-")
+    _mk61, _vd61, _ly61, _rs61 = [], [], [], []
+    for _i61 in range(240):
+        _m61 = {"sport": "nfl", "fd_event_id": 5000 + _i61,
+                "fd_market_id": f"bm{_i61}",
+                "fd_selection_id": f"bs{_i61}",
+                "market": "moneyline", "side": "home",
+                "line": None, "price": -110,
+                "market_time": "2026-11-15T18:00:00Z",
+                "home": "Lions", "away": "Bears"}
+        _mk61.append(_m61)
+        _vd61.append({"p": 0.90, "verdict": "BET HERE"})
+        _ly61.append("BET NOW")
+        _rs61.append({"key": _vl.market_key(_m61),
+                      "outcome": "won" if _i61 % 2 == 0
+                      else "lost",
+                      "closing_price": -130})
+    _vl.log_verdicts(_store61, "2026-11-12T10:00:00-05:00",
+                     _mk61, _vd61, _ly61)
+    _vl.settle_outcomes(_store61, _rs61,
+                        "2026-11-16T01:00:00-05:00")
+    _gr61 = _vl.graded_outcomes(_store61)
+    _cal61 = _sg61.calibration_table(_gr61)
+    _clv61 = _sg61.clv_table(_gr61)
+    _cov61 = _sg61.clv_coverage(_gr61)
+    _cg61 = (_cal61.get("groups") or [{}])[0]
+    _vg61 = (_clv61.get("groups") or [{}])[0]
+    check("build 61 calibration math: 240 graded at p 0.90, "
+          "half won — group n 240, mean_p 0.90, realized 0.50, "
+          "every bucket carries n + thin flag",
+          _cal61.get("n") == 240 and _cg61.get("n") == 240
+          and abs(_cg61.get("mean_p", 0) - 0.90) < 1e-9
+          and abs(_cg61.get("realized", 0) - 0.50) < 1e-9
+          and all("n" in b and "thin" in b
+                  for b in _cg61.get("buckets") or [])
+          and _cg61.get("n") == sum(
+              b["n"] for b in _cg61.get("buckets") or []),
+          f"cal={_cg61}")
+    check("build 61 CLV/coverage math: close -130 vs our "
+          "-110 on all 240 — mean CLV +4.1408, beat share 1.0, "
+          "coverage counts all 240 with a close",
+          abs((_vg61.get("mean_clv_pts") or 0) - 4.1408) < 0.001
+          and _vg61.get("beat_close_share") == 1.0
+          and _vg61.get("n") == 240
+          and _vg61.get("n_without_clv") == 0
+          and (_cov61.get("markets") or [{}])[0].get(
+              "n_with_clv") == 240,
+          f"clv={_vg61} cov={_cov61}")
+    _caps61 = []
+    _bounds61 = True
+    for _s61 in range(60):
+        _d61 = _sg61.tune_league(
+            _store61, "nfl",
+            f"2026-11-17T{_s61:02d}:00:00-05:00")
+        _w61 = _sg61.current_weights(_store61, "nfl")
+        _caps61.append(_w61["cap"])
+        for _comp61, (_lo61, _hi61) in \
+                _sg61.WEIGHT_BOUNDS.items():
+            _bounds61 = _bounds61 and (
+                _lo61 <= _w61["weights"][_comp61] <= _hi61)
+        _bounds61 = _bounds61 and (
+            _sg61.CAP_FLOOR <= _w61["cap"] <= 3.0)
+        if _d61["action"] == "none":
+            break
+    check("build 61 loop bounds: repeated tuning on the "
+          "synthetic store — weights stay inside the sealed "
+          "bounds and the cap never grows past 3.0",
+          _bounds61 and all(
+              b <= a for a, b in zip(_caps61, _caps61[1:])),
+          f"caps={_caps61}")
+
+    # (§6) live parser on the saved ESPN-shaped fixture: the
+    # in-progress game parses with scores/period/clock and
+    # units_remaining in NBA minutes ((4-3)*12 + 5 = 17);
+    # the final in the same payload is NOT shaped live.
+    with open(os.path.join(
+            HERE, "harness_fixtures",
+            "espn_nba_live.json")) as _lf61:
+        _live61 = _rf61.parse_live_scoreboard(
+            "nba", _date60(2024, 11, 15), json.load(_lf61))
+    check("build 61 live parser: the saved fixture's "
+          "in-progress game parses (80-74, Q3, 17.0 units "
+          "remaining) and its final is excluded",
+          len(_live61) == 1
+          and _live61[0]["home_score"] == 80
+          and _live61[0]["away_score"] == 74
+          and _live61[0]["period"] == 3
+          and _live61[0]["units_remaining"] == 17.0,
+          f"live={_live61}")
+
+    # (§7) stale badge evidence fields: a frozen market amid
+    # moving peers is flagged and the flag carries every
+    # evidence field the badge prints.
+    _pulls61 = [{"ts": 1700000000 + 600 * i, "price": -110}
+                for i in range(6)]
+    _peers61 = [{"ts": 1700000000 + 600 * i,
+                "implied": 0.50 + 0.02 * i} for i in range(6)]
+    _det61 = _pi61.detect_stale_line(_pulls61, _peers61)
+    check("build 61 stale badge: frozen line flagged with "
+          "its evidence (pulls_since_move, frozen_minutes, "
+          "peer_move_pts, last_move_at all populated)",
+          _det61.get("stale") is True
+          and _det61.get("pulls_since_move") == 5
+          and (_det61.get("frozen_minutes") or 0) >= 30
+          and (_det61.get("peer_move_pts") or 0) > 5
+          and _det61.get("last_move_at") is not None,
+          f"det={_det61}")
+
+    # (§2/escb) payload completeness: every local module
+    # main.py imports is in build_escb's payload list.
+    import ast as _ast61
+    _tree61 = _ast61.parse(_src)
+    _mods61 = {n.names[0].name.split(".")[0]
+               for n in _ast61.walk(_tree61)
+               if isinstance(n, _ast61.Import)}
+    _local61 = {m for m in _mods61
+                if os.path.exists(os.path.join(HERE, m + ".py"))}
+    _escb61 = open(os.path.join(HERE, "build_escb.py")).read()
+    check("build 61 escb payload: every module main.py "
+          "imports is carried by the bundle builder",
+          bool(_local61) and all(
+              f'"{m}.py"' in _escb61 for m in _local61),
+          f"local={sorted(_local61)}")
+
 
     failed = [r for r in RESULTS if not r[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks "

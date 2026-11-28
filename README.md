@@ -3,7 +3,20 @@
 **Public name: Scare_Bets (display: Scare Bets). Internal id:
 Bet_Finder — unchanged in the Xii rename and again in the
 Scare Bets rename (2026-11-01), so on-device data carries
-over. App release: 13.5.0 (build 60) — the board comes up
+over. App release: 13.6.0 (build 61) — the app now grades
+itself and shows its work: a boot report measured on the
+device itself, player history feeding player props, lean
+weights that tune themselves within sealed bounds from
+settled results (and return to the build 60 weights on the
+restore switch), an honest uncertainty range beside every
+priced verdict, live in-game probabilities that are never
+recorded as verdicts, stale-line badges that carry their
+evidence, a calibration surface with closing-line value,
+and board quality-of-life: state restore, follows with an
+alert strip, universal search that jumps to the exact card,
+a slip payout preview with a same-game warning and undo,
+a two-pane wide layout, and a Morning Brief. Underneath,
+13.5.0 (build 60) stands — the board comes up
 near-instantly: boot pricing is progressive (the first
 slice prices and renders, the rest prices behind it) and
 the snapshot parse is deferred past first paint. A manual
