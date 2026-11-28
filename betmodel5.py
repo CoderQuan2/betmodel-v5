@@ -10373,6 +10373,67 @@ def _chk_alt_total(mkt, ctx):
                          "is not built (see totals)")
 
 
+def _player_form_shift(player_history, side, is_home=None):
+    """Bounded player-form lean for one player-prop market
+    (Build 61). Consumes exactly the baseline dict
+    deep_history.player_history_for returns: recent_mean vs
+    season_mean for the priced stat, plus the home/away
+    split matching tonight's venue when `is_home` is known.
+
+    Components, each in [-1, 1] as a relative difference
+    against the season mean, each gated on a minimum sample
+    (recent_games >= 3; venue games >= 3): recent form
+    (weight 0.6) and venue form (weight 0.4), renormalized
+    over the components that qualified. The shift is capped
+    at +/-3.0 probability points — the team lean's cap —
+    computed for the OVER side and negated for an under.
+    Returns (shift_pts, provenance), or (None, thin-sample
+    provenance) when nothing qualified. Copies only: the
+    band's own numbers are never mutated by the caller, so
+    the verdict fingerprint stays honest."""
+    season = player_history.get("season_mean")
+    if not season:
+        return None, " | player form: no season baseline " \
+                     "to lean on (no shift)"
+    parts = []
+    weighted = 0.0
+    weight_sum = 0.0
+    if player_history.get("recent_games", 0) >= 3 \
+            and player_history.get("recent_mean") is not None:
+        rel = (player_history["recent_mean"] - season) / season
+        weighted += 0.6 * max(-1.0, min(1.0, rel))
+        weight_sum += 0.6
+        parts.append(
+            f"recent {player_history['recent_mean']:.1f} vs "
+            f"season {season:.1f} "
+            f"(n={player_history['recent_games']})")
+    venue_mean = venue_n = None
+    if is_home is True:
+        venue_mean, venue_n = (player_history.get("home_mean"),
+                               player_history.get("home_games", 0))
+        venue_label = "home"
+    elif is_home is False:
+        venue_mean, venue_n = (player_history.get("away_mean"),
+                               player_history.get("away_games", 0))
+        venue_label = "away"
+    else:
+        venue_label = None
+    if venue_label and venue_n >= 3 and venue_mean is not None:
+        rel = (venue_mean - season) / season
+        weighted += 0.4 * max(-1.0, min(1.0, rel))
+        weight_sum += 0.4
+        parts.append(f"{venue_label} {venue_mean:.1f} "
+                     f"(n={venue_n})")
+    if not weight_sum:
+        return None, " | player form: not enough settled " \
+                     "games to lean on (no shift)"
+    shift_over = max(-3.0, min(3.0, 8.0 * (weighted / weight_sum)))
+    shift_pts = -shift_over if side == "under" else shift_over
+    parts.append(f"shift {shift_pts:+.1f} pts")
+    stat = player_history.get("stat") or "stat"
+    return shift_pts, f" | player form ({stat}): " + ", ".join(parts)
+
+
 @register("player-props")
 def _chk_player_props(mkt, ctx):
     if mkt.get("sport") in ("nba", "mlb"):
@@ -10398,17 +10459,42 @@ def _chk_player_props(mkt, ctx):
                              f"stat not in their log; close by: "
                              f"tools/fetch_gamelogs.py")
     mkt2 = {**mkt, "_fragile": band["disagree_pts"] > AGREE_PTS}
+    # Build 61 player-form lean (copies-only seam): when the
+    # caller supplied a deep-history player baseline on the
+    # market (mkt["player_history"], deep_history
+    # .player_history_for's shape), shift a COPY of the band's
+    # price by the bounded form lean before grading — the
+    # band dict itself is never mutated. With no baseline
+    # supplied (every pre-Build-61 caller, and any empty
+    # player store) this block never runs and the path is
+    # byte-identical to Build 60.
+    price_p = band["price_p"]
+    p_pess = band["band"][0]
+    player_prov = ""
+    player_history = mkt.get("player_history")
+    if player_history:
+        is_home = None
+        team = mkt.get("team")
+        if team in ("home", "away"):
+            is_home = team == "home"
+        shift_pts, player_prov = _player_form_shift(
+            player_history, mkt.get("side", "over"), is_home)
+        if shift_pts is not None:
+            price_p = max(0.01, min(0.99,
+                                    price_p + shift_pts / 100.0))
+            p_pess = max(0.01, min(0.99,
+                                   p_pess + shift_pts / 100.0))
     grade, tags, verdict, verdict_reason, fails = _grade_and_gate(
-        mkt2, band["price_p"], band["price_p"], band["band"][0], ctx)
+        mkt2, price_p, price_p, p_pess, ctx)
     note = (f"two-family band [{band['band'][0] * 100:.1f}%, "
             f"{band['band'][1] * 100:.1f}%], priced at the "
-            f"{band['price_mode']}")
+            f"{band['price_mode']}") + player_prov
     if grade is not None:
         note += f" | grade {grade}"
         if fails:
             note += f" | gate: {'; '.join(fails)}"
-    return _verdict(mkt, "PRICED", p=band["price_p"], grade=grade,
-                    p_pess=band["band"][0],
+    return _verdict(mkt, "PRICED", p=price_p, grade=grade,
+                    p_pess=p_pess,
                     verdict=verdict, verdict_reason=verdict_reason, note=note)
 
 
