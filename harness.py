@@ -2756,10 +2756,20 @@ print(f"{mode}: IMPORTED jan={_s} jul={_u} "
               "quick", "nodnb"]
           and [o.text for o in _show5.options]
           == [t for _k, t in app.SHOW_MODES])
+    # build 61 re-pin (was v12.4: startup values are All/All):
+    # §8a state restore intentionally restores the sport
+    # view + Show filter across cold starts, so a fresh boot
+    # over shared storage opens on the PERSISTED values, not
+    # All/All — earlier drives in this same process set and
+    # persisted them. The substance kept: exact option sets,
+    # no Switch controls, and the dropdown values equal the
+    # persisted ui-state (All/All when nothing is persisted).
+    _ui5 = app.load_ui_state()
     check("v12.4: the Board shows dropdown is All sports + "
           "the slate's sports, at its startup values",
           [o.key for o in _sv5.options] == _exp5
-          and _sv5.value == "all" and _show5.value == "all"
+          and _sv5.value == (_ui5.get("sport_view") or "all")
+          and _show5.value == (_ui5.get("show") or "all")
           and not any(type(c).__name__ == "Switch"
                       for c in walk(board5)))
     _show5.on_select(SimpleNamespace(
@@ -5029,7 +5039,7 @@ print("KEYS", history_store.DETROIT.key,
         # PRICED verdict of the same session carries a
         # parallel interval containing its p; no counts at
         # all yields the honest full-width interval + wording.
-        _ivs61 = _LAST_SESSION.get("intervals") or []
+        _ivs61 = app._LAST_SESSION.get("intervals") or []
         _priced61 = [(v, iv) for v, iv in zip(_vs61, _ivs61)
                      if v.get("state") == "PRICED"
                      and v.get("p") is not None]
