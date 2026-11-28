@@ -172,8 +172,8 @@ def main():
     import betmodel5 as b5
 
     # ---------- identity ----------
-    check("APP_VERSION is 13.4.1", app.APP_VERSION == "13.4.1")
-    check("BUILD_NUMBER is 59", app.BUILD_NUMBER == 59)
+    check("APP_VERSION is 13.5.0", app.APP_VERSION == "13.5.0")
+    check("BUILD_NUMBER is 60", app.BUILD_NUMBER == 60)
     check("DISPLAY_NAME is Scare Bets",
           app.DISPLAY_NAME == "Scare Bets")
     check("PUBLIC_NAME is Scare_Bets",
@@ -1701,11 +1701,11 @@ def main():
     _wf = open(os.path.join(
         HERE, ".github", "workflows", "build-apk.yml")).read()
     _req = open(os.path.join(HERE, "requirements.txt")).read()
-    check("v13.4 version unified: README release line",
-          "13.4.1 (build 59)" in _readme)
-    check("v13.4 version unified: workflow build args",
-          '--build-version "13.4.1"' in _wf
-          and '--build-number "59"' in _wf)
+    check("v13.5 version unified: README release line",
+          "13.5.0 (build 60)" in _readme)
+    check("v13.5 version unified: workflow build args",
+          '--build-version "13.5.0"' in _wf
+          and '--build-number "60"' in _wf)
 
     # ---------- 13.4.1: the timezone fix ----------
     # The packaged Android Python ships no system timezone
@@ -2508,23 +2508,70 @@ print(f"{mode}: IMPORTED jan={_s} jul={_u} "
             STORAGE, "Bet_Finder-last-pull.json")))
         _snap_nba = [m for m in _snap["markets"]
                      if m.get("sport") == "nba"]
-        check("v12.3: choosing + pulling a sport refreshes "
-              "only that sport in the saved slate",
+        # BUILD 60 re-pin (was: the manual Pull refreshed
+        # ONLY the chosen sport): a manual Pull now FIRST
+        # refreshes the chosen sport scoped, THEN the same
+        # worker chains the remaining sports — each as its
+        # own partial slice under its own stamp, skipping
+        # routed duplicates (ncaaf rides nfl's page: the
+        # stub parser stamps only nfl, so the fixture's
+        # ncaaf slice is truthfully replaced by the nfl
+        # pull and no ncaaf slice remains) — snapshot saved
+        # with all sports at the end, one final render.
+        # Under the stubs every sport yields 3 markets and
+        # the fetch count is deterministic: nba 2 (page +
+        # custom page) first, then the chain in
+        # FANDUEL_EVENT_TYPES order — nfl 2, nhl 2, the
+        # other 14 sports 1 each = 20 fetches, none of them
+        # the app-context tree.
+        _chain_sports = [s for s in b5.FANDUEL_EVENT_TYPES
+                         if s != "nba"]
+        _exp_fetch_sports = []
+        for _cs in ["nba"] + _chain_sports:
+            _exp_fetch_sports.append(_cs)
+            if _cs in ("nfl", "nba", "nhl"):
+                _exp_fetch_sports.append(_cs)
+        _got_fetch_sports = []
+        for _e, _p in _fetch_calls:
+            if _p.get("customPageId"):
+                _got_fetch_sports.append(_p["customPageId"])
+            else:
+                _got_fetch_sports.append(next(
+                    _s for _s, _tid
+                    in b5.FANDUEL_EVENT_TYPES.items()
+                    if _tid == _p.get("eventTypeId")))
+        check("build 60 re-pin (was v12.3: choosing + pulling "
+              "a sport refreshes only that sport): a manual "
+              "Pull refreshes the chosen sport FIRST (scoped), "
+              "then chains the remaining sports in the same "
+              "worker — every sport lands as its own partial "
+              "slice under its own stamp in the saved slate",
               len(_pull_btns) == 1
               and len(_snap_nba) == 3
               and all(m.get("home") in ("AAA", "CCC")
                       for m in _snap_nba)
-              and any(m.get("sport") == "nfl"
-                      for m in _snap["markets"])
-              and _snap["sports"]["nba"].get("slate_markets")
-              == 3
-              and "pulled_at" in _snap["sports"]["nba"]
-              and "pulled_at" not in _snap["sports"]["nfl"]
-              and len(_fetch_calls) == 2
+              and set(_snap["sports"])
+              == set(b5.FANDUEL_EVENT_TYPES)
+              and all(
+                  _snap["sports"][_s].get("slate_markets") == 3
+                  and "pulled_at" in _snap["sports"][_s]
+                  for _s in b5.FANDUEL_EVENT_TYPES)
+              and len(_snap["markets"])
+              == 3 * len(b5.FANDUEL_EVENT_TYPES)
+              and all(
+                  sum(1 for m in _snap["markets"]
+                      if m.get("sport") == _s) == 3
+                  for _s in b5.FANDUEL_EVENT_TYPES)
+              and "ncaaf" not in {m.get("sport")
+                                  for m in _snap["markets"]}
+              and _got_fetch_sports == _exp_fetch_sports
+              and len(_fetch_calls) == 20
               and not any("dataEntries" in (p or {})
                           for _e, p in _fetch_calls)
               and app.load_chosen_sport() == "nba"
               and any("Pulled Basketball" in t
+                      and "Then pulled the rest of the board "
+                      "sport by sport (16 more)" in t
                       for t in texts(board4)))
         check("v12.3: the background harvest follows the "
               "scoped pull — the saved slate carries the "
@@ -2538,6 +2585,46 @@ print(f"{mode}: IMPORTED jan={_s} jul={_u} "
         b5.fd_parse_sport_page = _orig_parse
         b5.fd_event_menu = _orig_event_menu
         app.set_chosen_sport("nfl")
+
+    # BUILD 60 re-base for the downstream drives: the
+    # chained pull above truthfully replaced the whole
+    # board with stub slices (the fixture's priced NFL /
+    # NCAAF markets are gone — that IS the new behavior,
+    # pinned above). The v12.4+ drives below test board
+    # rendering, armor, gold and expansion on a PRICED
+    # fixture slate, so the standing snapshot is re-based
+    # to the pre-chain accumulated shape — the fixture
+    # record plus the stub NBA slice the scoped pull
+    # landed (with its harvest menus) — exactly the slate
+    # those drives were written against. The chained
+    # snapshot itself was already asserted in full above;
+    # nothing downstream reads it.
+    _nba_entry_rb = dict(_snap["sports"]["nba"])
+    _nba_entry_rb.pop("menus_pending", None)
+    _stub_menus_rb = {k: v for k, v in
+                      (_snap.get("event_menus") or {}).items()
+                      if str(k).startswith("stub-nba")}
+    _restore_rb = app.merge_sport_pull(
+        json.loads(json.dumps(_rec)),
+        {"pulled_at": _nba_entry_rb.get("pulled_at"),
+         "source": app.MENU_SOURCE, "verified": True,
+         "sport": "nba",
+         "markets": [m for m in _snap["markets"]
+                     if m.get("sport") == "nba"],
+         "sports": {"nba": _nba_entry_rb},
+         "event_menus": _stub_menus_rb})
+    with open(os.path.join(
+            STORAGE, "Bet_Finder-last-pull.json"), "w") as _fh:
+        json.dump(_restore_rb, _fh)
+    check("build 60 re-base: downstream drives start from "
+          "the fixture slate + the stub NBA slice (the "
+          "pre-chain accumulated shape)",
+          len(_restore_rb["markets"])
+          == len(_rec["markets"]) + 3
+          and {m.get("sport") for m in _restore_rb["markets"]}
+          == {"nfl", "ncaaf", "nba"}
+          and set(_stub_menus_rb)
+          == {"stub-nba-1", "stub-nba-2"})
 
     # ---------- v12.4 startup / dropdowns / diet ----------
     # startup.wav: exists, <25KB, valid WAV, ~700 ms
@@ -3449,25 +3536,64 @@ print(f"{mode}: IMPORTED jan={_s} jul={_u} "
         det.on_tap(SimpleNamespace(
             control=det,
             local_position=SimpleNamespace(x=x, y=y)))
-    # (d) C expansion: byte-equal to a direct expanded draw.
+    # (d) C expansion. BUILD 60 re-pin: the controls-depth
+    # mode (DEPTH_CONTROLS, the shipped setting) replaces
+    # the drawn expansion — an expanded card's bitmap is
+    # the FACE ONLY (byte-identical to the collapsed draw,
+    # same height) and the depth rides as REAL controls
+    # beneath it in the same list column. The intent is
+    # unchanged (a tap expands the card and shows its
+    # depth); the medium is the new behavior, so the pin
+    # asserts the face bytes + the controls column: every
+    # _depth_sections title for this market and the
+    # Add to slip affordance.
     _det11 = _dets11[0]
     _m11b, _v11b = _cmap11[_det11.content.src]
     _tap11(_det11, 100, 10)
-    _dets11x = _board_dets11()
-    _exp_c11 = app._card_png_expanded(
-        _m11b, _v11b, _fresh11, _q11,
-        edge_pts=app.market_edge_pts(_m11b, _v11b),
-        lane_ctx=_ctx11)[0]
-    _xdet11 = next((c for c in _dets11x
-                    if c.content.src == _exp_c11), None)
-    check("v12.11: tapping a Board row expands it — the "
-          "replacement image byte-matches a direct expanded "
-          "draw and is taller than the row",
-          _xdet11 is not None
-          and app._card_key(_m11b) in app._CARD_DETAILS_OPEN
+
+    def _board_cols11():
+        _ls = [c for c in walk(cards11)
+               if type(c).__name__ == "Column"]
+        _cl = max(_ls, key=lambda c: sum(
+            1 for x in getattr(c, "controls", [])
+            if type(x).__name__
+            in ("GestureDetector", "Column")))
+        return [x for x in _cl.controls
+                if type(x).__name__ == "Column"]
+    _xcols11 = _board_cols11()
+    _xcol11 = _xcols11[0] if len(_xcols11) == 1 else None
+    _xdet11 = (_xcol11.controls[0]
+               if _xcol11 is not None
+               and len(_xcol11.controls) == 2 else None)
+    _xdepth11 = (_xcol11.controls[1]
+                 if _xcol11 is not None
+                 and len(_xcol11.controls) == 2 else None)
+    _sect11 = app._depth_sections(
+        _m11b, _v11b, _fresh11, _q11, lane_ctx=_ctx11,
+        edge_pts=app.market_edge_pts(_m11b, _v11b))
+    _xtexts11 = texts(_xdepth11) if _xdepth11 is not None \
+        else []
+    _xbtns11 = [_btn_label11(c) for c in walk(_xdepth11)
+                if type(c).__name__ == "Button"] \
+        if _xdepth11 is not None else []
+    check("build 60 re-pin (was v12.11: tapping a Board "
+          "row expands it to a taller drawn expansion): "
+          "tapping a Board row expands it — the face bitmap "
+          "byte-matches the collapsed draw and the depth "
+          "controls column beneath it carries every "
+          "_depth_sections title + the Add to slip "
+          "affordance",
+          _xcol11 is not None
+          and _xdet11 is not None
+          and _xdet11.content.src == _det11.content.src
           and _PIL_Image.open(io.BytesIO(
-              _xdet11.content.src)).size[1] > 177)
-    _tap11(_xdet11, 100, 10)
+              _xdet11.content.src)).size == (1170, 177)
+          and _xdepth11 is not None
+          and all(_t in _xtexts11 for _t, _l in _sect11)
+          and "Add to slip" in _xbtns11
+          and app._card_key(_m11b) in app._CARD_DETAILS_OPEN)
+    if _xdet11 is not None:
+        _tap11(_xdet11, 100, 10)
     check("v12.11: tapping the expanded row's body "
           "collapses it back to the collapsed draw",
           app._card_key(_m11b) not in app._CARD_DETAILS_OPEN
@@ -3504,37 +3630,88 @@ print(f"{mode}: IMPORTED jan={_s} jul={_u} "
               c.content.src)).size == (1170, 408)
               for c in _fdets11),
           f"finds dets={len(_fdets11)}")
-    # (d) B expansion: byte-equal to a direct expanded
-    # ticket draw, taller than the ticket.
+    # (d) B expansion. BUILD 60 re-pin, same controls-mode
+    # behavior as the Board above: the expanded ticket's
+    # bitmap is the face only (byte-identical, 1170x408)
+    # and its depth is the controls column beneath it.
     _fdet11 = _fdets11[0]
     _fm11, _fv11, _fe11, _fr11 = _bmap11[_fdet11.content.src]
     _tap11(_fdet11, 100, 10)
-    _exp_b11 = app._card_png_expanded(
-        _fm11, _fv11, _fresh11, _q11, rank=_fr11,
-        edge_pts=_fe11, lane_ctx=_ctx11, design="B")[0]
-    _fxdet11 = next((c for c in _finds_dets11()
-                     if c.content.src == _exp_b11), None)
-    check("v12.11: tapping a Finds ticket expands it — "
-          "the replacement image byte-matches a direct "
-          "expanded ticket draw and is taller than the "
-          "ticket",
+    _fxcol11 = next(
+        (c for c in walk(_betfi11)
+         if type(c).__name__ == "Column"
+         and len(getattr(c, "controls", []) or []) == 2
+         and type(c.controls[0]).__name__ == "GestureDetector"
+         and c.controls[0].content.src == _fdet11.content.src),
+        None)
+    _fxdet11 = (_fxcol11.controls[0] if _fxcol11 is not None
+                else None)
+    _fxdepth11 = (_fxcol11.controls[1]
+                  if _fxcol11 is not None else None)
+    _fsect11 = app._depth_sections(
+        _fm11, _fv11, _fresh11, _q11, lane_ctx=_ctx11,
+        edge_pts=_fe11)
+    _fxtexts11 = texts(_fxdepth11) if _fxdepth11 is not None \
+        else []
+
+    def _btn_label11f(c):
+        t = getattr(c, "text", None)
+        if t:
+            return t
+        ct = getattr(c, "content", None)
+        if isinstance(ct, str):
+            return ct
+        return getattr(ct, "value", None)
+    _fxbtns11 = [_btn_label11f(c) for c in walk(_fxdepth11)
+                 if type(c).__name__ == "Button"] \
+        if _fxdepth11 is not None else []
+    check("build 60 re-pin (was v12.11: tapping a Finds "
+          "ticket expands it to a taller drawn expansion): "
+          "tapping a Finds ticket expands it — the face "
+          "bitmap byte-matches the collapsed ticket draw "
+          "and the depth controls column beneath it "
+          "carries every _depth_sections title + the "
+          "Add to slip affordance",
           _fxdet11 is not None
-          and app._card_key(_fm11) in app._CARD_DETAILS_OPEN
           and _PIL_Image.open(io.BytesIO(
-              _fxdet11.content.src)).size[1] > 408)
-    # (e) the SLIP zone on the expanded ticket routes to
-    # the Slip view, whose Protected Slip panel populates
-    # through the app's own path; the card stays expanded.
-    _tap11(_fxdet11, 195, _fxdet11.content.height - 10)
+              _fxdet11.content.src)).size == (1170, 408)
+          and _fxdepth11 is not None
+          and all(_t in _fxtexts11 for _t, _l in _fsect11)
+          and "Add to slip" in _fxbtns11
+          and app._card_key(_fm11) in app._CARD_DETAILS_OPEN)
+    # (e) BUILD 60 re-pin (was: the expanded ticket's drawn
+    # SLIP zone): in controls mode the slip route is the
+    # depth column's real "Open slip" button — it routes
+    # to the Slip view, whose Protected Slip panel
+    # populates through the app's own path; the card
+    # stays expanded.
+    def _btn_label11x(c):
+        t = getattr(c, "text", None)
+        if t:
+            return t
+        ct = getattr(c, "content", None)
+        if isinstance(ct, str):
+            return ct
+        return getattr(ct, "value", None)
+    _open_slip11 = next(
+        (c for c in walk(_fxdepth11)
+         if type(c).__name__ == "Button"
+         and _btn_label11x(c) == "Open slip"),
+        None) if _fxdepth11 is not None else None
+    if _open_slip11 is not None:
+        _open_slip11.on_click(SimpleNamespace())
     _all11 = []
     for _r in page11.controls:
         _all11 += texts(_r)
-    check("v12.11: the expanded ticket's SLIP zone opens "
-          "the Slip view and the Protected Slip panel "
-          "populates (its header prints); the card itself "
-          "stays expanded",
-          any("PROTECTED SLIP — PLACEMENT-READY" in t
-              for t in _all11)
+    check("build 60 re-pin (was v12.11: the expanded "
+          "ticket's SLIP zone opens the Slip view): the "
+          "expanded ticket's depth controls carry an "
+          "Open slip button that opens the Slip view and "
+          "the Protected Slip panel populates (its header "
+          "prints); the card itself stays expanded",
+          _open_slip11 is not None
+          and any("PROTECTED SLIP — PLACEMENT-READY" in t
+                  for t in _all11)
           and app._card_key(_fm11) in app._CARD_DETAILS_OPEN)
     app._CARD_DETAILS_OPEN.clear()
     page11.navigation_bar.on_change(SimpleNamespace(
@@ -4123,6 +4300,601 @@ print(f"{mode}: IMPORTED jan={_s} jul={_u} "
           and "UNBUILT-DATA" in _g7html3
           and "/api/history.json" in _g4html3
           and "/api/history.json" in _g7html3)
+
+    # ---------- build 60 gate ----------
+    # New-behavior checks for this build, in the harness's
+    # own style: deterministic, no network (subprocess
+    # children inherit this interpreter; the selection
+    # server is loopback). ORDER MATTERS in one place: the
+    # card-controls drive (i) boots a fresh page, whose
+    # boot worker starts the deep-history update whenever
+    # the on-file store is non-empty (it would fetch) — so
+    # (i) runs BEFORE (g)/(h) seed the app-root deep store.
+    import subprocess as _sp60
+    import deep_history as _dh60
+    import results_feed as _rf60
+    import shutil as _sh60
+    from datetime import date as _date60
+
+    # (a) packaged-layout simulation: the app modules sit
+    # in a subdir whose parent has NO data folder (the
+    # engine's import-time data root is absent — the
+    # packaged failure layout); storage is a fresh temp
+    # dir. After import, every engine *_PATH global must
+    # resolve under the storage engine-data dir (the
+    # repoint sweep), and the boot fit report must read
+    # 49/49 after the evidence pack seeds.
+    _pkg_root60 = tempfile.mkdtemp(prefix="betfi60-pkg-")
+    try:
+        _pkg_sub60 = os.path.join(_pkg_root60, "sub")
+        os.makedirs(os.path.join(_pkg_sub60, "data"))
+        for _fn60 in os.listdir(HERE):
+            if _fn60.endswith(".py"):
+                _sh60.copy(os.path.join(HERE, _fn60),
+                           os.path.join(_pkg_sub60, _fn60))
+        for _fn60 in os.listdir(os.path.join(HERE, "data")):
+            if _fn60 == "lab_export.json" or (
+                    _fn60.startswith("v5-")
+                    and _fn60.endswith(".json")):
+                _sh60.copy(os.path.join(HERE, "data", _fn60),
+                           os.path.join(_pkg_sub60, "data",
+                                        _fn60))
+        _pkg_storage60 = os.path.join(_pkg_root60, "storage")
+        os.makedirs(_pkg_storage60)
+        _pkg_child60 = r'''
+import os, sys
+import main as app
+import betmodel5 as b5
+sub = sys.argv[1]
+eng = os.path.join(os.environ["FLET_APP_STORAGE_DATA"],
+                   "Bet_Finder-engine-data")
+bad = [a for a, v in vars(b5).items()
+       if a.endswith("_PATH") and isinstance(v, str)
+       and os.path.normpath(v) != eng
+       and not os.path.normpath(v).startswith(eng + os.sep)]
+fit = app.fit_inventory()
+print("FILEOK", os.path.dirname(
+    os.path.abspath(app.__file__)) == sub)
+print("BAD", len(bad), bad[:3])
+print("FIT", len(fit["expected"]), len(fit["present"]))
+'''
+        _pkg_r60 = _sp60.run(
+            [sys.executable, "-c", _pkg_child60, _pkg_sub60],
+            cwd=_pkg_sub60,
+            env={**os.environ,
+                 "FLET_APP_STORAGE_DATA": _pkg_storage60,
+                 "PYTHONPATH": _pkg_sub60},
+            capture_output=True, text=True, timeout=300)
+        _pkg_out60 = _pkg_r60.stdout
+        check("build 60 packaged layout: in a subdir layout "
+              "with no sibling data folder, every engine "
+              "*_PATH global resolves under the storage "
+              "engine-data dir after import",
+              "FILEOK True" in _pkg_out60
+              and "BAD 0" in _pkg_out60,
+              _pkg_out60.strip()[-200:]
+              + _pkg_r60.stderr.strip()[-200:])
+        check("build 60 packaged layout: fit_inventory "
+              "reports 49/49 present after seeding in the "
+              "packaged layout",
+              "FIT 49 49" in _pkg_out60,
+              _pkg_out60.strip()[-200:])
+    finally:
+        _sh60.rmtree(_pkg_root60, ignore_errors=True)
+
+    # (b) timezone gate: PYTHONTZPATH restricted to ONLY
+    # the tzdata package's zoneinfo directory (the
+    # packaged condition, positively): Detroit resolves
+    # and all three Detroit-carrying modules import with
+    # working constants.
+    import tzdata as _tzdata60
+    _tzdir60 = os.path.join(
+        os.path.dirname(_tzdata60.__file__), "zoneinfo")
+    _tz_child60 = r'''
+from zoneinfo import ZoneInfo
+from datetime import datetime
+import history_store, verdict_ledger, deep_history
+_jan = datetime(2026, 1, 15, 12, tzinfo=ZoneInfo(
+    "America/Detroit"))
+_jul = datetime(2026, 7, 15, 12, tzinfo=ZoneInfo(
+    "America/Detroit"))
+print("OFFSETS", int(_jan.utcoffset().total_seconds()),
+      int(_jul.utcoffset().total_seconds()))
+print("KEYS", history_store.DETROIT.key,
+      verdict_ledger.DETROIT.key, deep_history.DETROIT.key)
+'''
+    _tz_r60 = _sp60.run(
+        [sys.executable, "-c", _tz_child60],
+        env={**os.environ, "PYTHONTZPATH": _tzdir60,
+             "PYTHONPATH": HERE},
+        capture_output=True, text=True, timeout=120)
+    check("build 60 tz gate: with PYTHONTZPATH restricted "
+          "to the tzdata package alone, America/Detroit "
+          "resolves and history_store / verdict_ledger / "
+          "deep_history import with working Detroit "
+          "constants",
+          "OFFSETS -18000 -14400" in _tz_r60.stdout
+          and "KEYS America/Detroit America/Detroit "
+              "America/Detroit" in _tz_r60.stdout,
+          _tz_r60.stdout.strip() + _tz_r60.stderr.strip()[-200:])
+
+    # (c) deep-history store mechanics in a temp root.
+    _c_root60 = tempfile.mkdtemp(prefix="betfi60-deep-")
+    try:
+        def _team60(eid, abbr, name, loc=None, short=None):
+            return {"espn_id": eid, "abbr": abbr, "name": name,
+                    "short": short or name,
+                    "location": loc or name}
+        _X60 = _team60("X", "X", "Xtown Xers")
+        _Y60 = _team60("Y", "Y", "Yville Yaks")
+        _Z60 = _team60("Z", "Z", "Zcity Zeps")
+        _c_games60 = [
+            {"league": "nba", "espn_id": "c1",
+             "date": "2026-01-05", "home": _X60, "away": _Y60,
+             "home_score": 100, "away_score": 80,
+             "winner": "home"},
+            {"league": "nba", "espn_id": "c2",
+             "date": "2026-01-12", "home": _Z60, "away": _X60,
+             "home_score": 90, "away_score": 70,
+             "winner": "home"},
+            {"league": "nba", "espn_id": "c3",
+             "date": "2026-01-20", "home": _X60, "away": _Z60,
+             "home_score": 110, "away_score": 90,
+             "winner": "home"},
+            {"league": "ncaab", "espn_id": "c4",
+             "date": "2026-01-08",
+             "home": _team60("P1", "PUR",
+                             "Purdue Boilermakers",
+                             loc="Purdue", short="Purdue"),
+             "away": _team60("I1", "IND", "Indiana Hoosiers",
+                             loc="Indiana", short="Indiana"),
+             "home_score": 80, "away_score": 70,
+             "winner": "home"}]
+        _c_r1_60 = _dh60.record_results(_c_root60, _c_games60)
+        _c_r2_60 = _dh60.record_results(_c_root60, _c_games60)
+        check("build 60 deep store: record + dedupe — a "
+              "second record of the same games is all "
+              "duplicates and changes nothing",
+              _c_r1_60 == {"recorded": 4, "duplicates": 0}
+              and _c_r2_60 == {"recorded": 0, "duplicates": 4}
+              and len(_dh60.load_results(_c_root60)) == 4)
+        _c_cov60 = _dh60.coverage(_c_root60)
+        check("build 60 deep store: coverage counts and "
+              "span are the recorded games' own",
+              _c_cov60["total"] == {"games": 4,
+                                    "from": "2026-01-05",
+                                    "to": "2026-01-20"}
+              and _c_cov60["nba"]["games"] == 3
+              and _c_cov60["ncaab"]["games"] == 1)
+        _c_idx60 = _dh60.build_index(
+            _dh60.load_results(_c_root60, "nba"))
+        _c_form60 = _dh60.form(_c_idx60, "nba", "X",
+                               "2026-02-01")
+        check("build 60 deep store: form math on known "
+              "records (3 played, 2-1, home 2-0, away 0-1, "
+              "mean margin +6.667)",
+              _c_form60 == {"played": 3, "won": 2, "lost": 1,
+                            "win_pct": 0.6667,
+                            "home_played": 2, "home_won": 2,
+                            "away_played": 1, "away_won": 0,
+                            "avg_margin": 6.667},
+              f"form={_c_form60}")
+        check("build 60 deep store: head-to-head math on "
+              "known records (X vs Z split their two "
+              "meetings)",
+              _dh60.head_to_head(_c_idx60, "nba", "X", "Z",
+                                 "2026-02-01")
+              == {"played": 2, "a_won": 1, "b_won": 1})
+        check("build 60 deep store: resolve_team resolves "
+              "a college mascot case (ESPN 'Purdue "
+              "Boilermakers' vs market 'Purdue')",
+              _dh60.resolve_team(_c_root60, "ncaab",
+                                 "Purdue") == "P1")
+    finally:
+        _sh60.rmtree(_c_root60, ignore_errors=True)
+
+    # (d) results parsing offline, on ONE real ESPN
+    # scoreboard response saved as a fixture (NBA,
+    # 2024-11-15). results_feed.parse_scoreboard is the
+    # pure parser fetch_day already delegates to — no
+    # refactor was needed; the pin is on its real shape
+    # (league, day, payload).
+    _d_payload60 = json.load(open(os.path.join(
+        HERE, "harness_fixtures", "espn_nba_20241115.json")))
+    _d_res60 = _rf60.parse_scoreboard(
+        "nba", _date60(2024, 11, 15), _d_payload60)
+    check("build 60 results parsing: the saved ESPN NBA "
+          "2024-11-15 scoreboard parses to 12 finals with "
+          "int scores and the query-date stamp",
+          len(_d_res60) == 12
+          and all(isinstance(r["home_score"], int)
+                  and isinstance(r["away_score"], int)
+                  for r in _d_res60)
+          and all(r["date"] == "2024-11-15"
+                  and r["league"] == "nba" for r in _d_res60)
+          and all((r["winner"] == "home")
+                  == (r["home_score"] > r["away_score"])
+                  for r in _d_res60))
+    _d_payload60b = json.loads(json.dumps(_d_payload60))
+    _d_payload60b["events"][0]["status"]["type"][
+        "completed"] = False
+    check("build 60 results parsing: a non-final event "
+          "in the same payload is excluded, never shaped",
+          len(_rf60.parse_scoreboard(
+              "nba", _date60(2024, 11, 15),
+              _d_payload60b)) == 11)
+
+    # (e) progressive pricing through the session API.
+    _e_mkts60 = _rec["markets"][:120]
+    _e_sess60 = app._pricing_session(_e_mkts60, _rec, {})
+    app._price_session_slice(_e_sess60, app.PRICING_CHUNK)
+    _e_sv60 = app._session_verdicts(_e_sess60)
+    _e_cache_ids60 = {id(v) for v in
+                      _e_sess60["cache"].values()}
+    check("build 60 progressive pricing: after the first "
+          "slice, _session_verdicts shows the priced head "
+          "+ a placeholder tail (placeholder note present, "
+          "placeholders NOT in the cache)",
+          _e_sess60["next"] == app.PRICING_CHUNK
+          and len(_e_sess60["cache"]) == app.PRICING_CHUNK
+          and _e_sv60[:app.PRICING_CHUNK]
+          == _e_sess60["verdicts"][:app.PRICING_CHUNK]
+          and all(v["state"] == "UNPRICED"
+                  and v["note"] == app.UNPRICED_PENDING_NOTE
+                  and id(v) not in _e_cache_ids60
+                  for v in _e_sv60[app.PRICING_CHUNK:]))
+    app._price_session_slice(_e_sess60)
+    _e_full60, _e_c60 = app._price_markets_cached(
+        _e_mkts60, _rec, {})
+    check("build 60 progressive pricing: after the full "
+          "pass, the session's verdicts equal "
+          "_price_markets_cached's output for the same "
+          "slate",
+          _e_sess60["next"] == len(_e_mkts60)
+          and list(_e_sess60["verdicts"]) == _e_full60)
+
+    # (f) selection side door against the instrument
+    # server (already running from the 3D drives).
+    _f_port60 = app.ensure_instrument_server()
+    _f_got60 = []
+    app.bind_selection_hook(lambda sel: _f_got60.append(sel))
+    try:
+        def _f_req60(method, path, body=None):
+            data = None
+            headers = {}
+            if body is not None:
+                data = json.dumps(body).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            req = _ur3.Request(
+                f"http://127.0.0.1:{_f_port60}{path}",
+                data=data, headers=headers, method=method)
+            try:
+                with _ur3.urlopen(req, timeout=15) as r:
+                    return r.status, r.read()
+            except _ue3.HTTPError as e:
+                return e.code, e.read()
+        _f_st60, _f_body60 = _f_req60(
+            "POST", "/api/selection",
+            {"market_key": "build60-probe"})
+        _f_deadline60 = time.time() + 5
+        while not _f_got60 and time.time() < _f_deadline60:
+            time.sleep(0.1)
+        time.sleep(1.3)  # a second poll cycle: no replay
+        check("build 60 side door: POST /api/selection "
+              "answers 200 {\"ok\": true} and the registered "
+              "hook receives the selection exactly once "
+              "(second poll = nothing)",
+              _f_port60 is not None and _f_st60 == 200
+              and json.loads(_f_body60) == {"ok": True}
+              and _f_got60 == [{"market_key": "build60-probe"}]
+              and app._take_pending_selection() is None,
+              f"got={_f_got60}")
+        _f_st60b, _f_body60b = _f_req60(
+            "POST", "/api/nope", {"x": 1})
+        check("build 60 side door: an unknown POST path "
+              "answers 404 JSON",
+              _f_st60b == 404
+              and json.loads(_f_body60b).get("error")
+              == "unknown_api_path")
+        _f_st60c, _f_body60c = _f_req60(
+            "GET", "/api/slate.json")
+        check("build 60 side door: GET /api/slate.json "
+              "still answers 200 JSON while the door is live",
+              _f_st60c == 200
+              and isinstance(json.loads(_f_body60c), dict))
+    finally:
+        app.bind_selection_hook(None)
+
+    # (i) card controls + tap-to-slip guards, on a fresh
+    # page over the fixture slate (deep store still empty
+    # here — see the order note above). The standing
+    # snapshot is re-based to the fixture + stub-NBA slate
+    # first (the v12.3 re-base record): a later drive left
+    # the all-stub chained slate on disk, whose identical
+    # AAA/BBB rows collide in the image->market map and
+    # whose markets are all UNPRICED — card controls are
+    # pinned on priced, distinct cards.
+    with open(os.path.join(
+            STORAGE, "Bet_Finder-last-pull.json"),
+            "w") as _fh60:
+        json.dump(_restore_rb, _fh60)
+    page60 = FakePage()
+    app.main(page60)
+    sw60 = page60.controls[1]
+    board60 = sw60.content
+    bsw60 = [c for c in walk(board60)
+             if type(c).__name__ == "AnimatedSwitcher"]
+    cards60 = bsw60[0].content
+    _show60 = next(c for c in walk(cards60)
+                   if type(c).__name__ == "Dropdown"
+                   and [o.key for o in c.options]
+                   == [k for k, _t in app.SHOW_MODES])
+    _show60.on_select(SimpleNamespace(
+        control=SimpleNamespace(value="all")))
+
+    def _btn_label60(c):
+        ct = getattr(c, "content", None)
+        if isinstance(ct, str):
+            return ct
+        return getattr(ct, "value", None)
+    _price60 = next(c for c in walk(cards60)
+                    if type(c).__name__ == "Button"
+                    and _btn_label60(c) == "Price Slate")
+    _price60.on_click(SimpleNamespace())
+    _rec60 = app._CURRENT_SLATE["rec"]
+    _mkts60 = _rec60["markets"]
+    _vrd60 = b5.run_slate(_rec60, print_out=False)
+    _q60 = app.game_quotes(_mkts60)
+    _ctx60 = app.lane_contexts(_mkts60)
+    _cmap60 = {}
+    for _m, _v in zip(_mkts60, _vrd60):
+        _cmap60[app.draw_row_c(
+            _m, _v, app.market_edge_pts(_m, _v))] = (_m, _v)
+
+    def _clist60():
+        _ls = [c for c in walk(cards60)
+               if type(c).__name__ == "Column"]
+        return max(_ls, key=lambda c: sum(
+            1 for x in getattr(c, "controls", [])
+            if type(x).__name__
+            in ("GestureDetector", "Column")))
+
+    def _xcol60():
+        return next(
+            (x for x in _clist60().controls
+             if type(x).__name__ == "Column"
+             and len(getattr(x, "controls", []) or []) == 2
+             and type(x.controls[0]).__name__
+             == "GestureDetector"),
+            None)
+    _dets60 = [x for x in _clist60().controls
+               if type(x).__name__ == "GestureDetector"]
+    _det60 = _dets60[0]
+    _m60, _v60 = _cmap60[_det60.content.src]
+    _det60.on_tap(SimpleNamespace(
+        control=_det60,
+        local_position=SimpleNamespace(x=100, y=10)))
+    _xcol60v = _xcol60()
+    _xdepth60 = (_xcol60v.controls[1]
+                 if _xcol60v is not None else None)
+    _sect60 = app._depth_sections(
+        _m60, _v60, _rec60, _q60, lane_ctx=_ctx60,
+        edge_pts=app.market_edge_pts(_m60, _v60))
+    _xtexts60 = texts(_xdepth60) if _xdepth60 is not None \
+        else []
+    _xbtns60 = [_btn_label60(c) for c in walk(_xdepth60)
+                if type(c).__name__ == "Button"] \
+        if _xdepth60 is not None else []
+    check("build 60 card controls: expanding a card "
+          "mounts the controls column beneath the face — "
+          "every _depth_sections title + an 'Add to slip' "
+          "affordance",
+          _xcol60v is not None
+          and _xcol60v.controls[0].content.src
+          == _det60.content.src
+          and all(_t in _xtexts60 for _t, _l in _sect60)
+          and "Add to slip" in _xbtns60
+          and app._card_key(_m60) in app._CARD_DETAILS_OPEN)
+    _add60 = next(
+        (c for c in walk(_xdepth60)
+         if type(c).__name__ == "Button"
+         and _btn_label60(c) == "Add to slip"),
+        None) if _xdepth60 is not None else None
+    if _add60 is not None:
+        _add60.on_click(SimpleNamespace())
+    _is_leg60 = app._CARD_HOOKS.get("is_leg")
+    _xcol60b = _xcol60()
+    _xbtns60b = [_btn_label60(c)
+                 for c in walk(_xcol60b.controls[1])
+                 if type(c).__name__ == "Button"] \
+        if _xcol60b is not None else []
+    check("build 60 tap-to-slip: the depth column's Add "
+          "to slip puts the card's own market on the "
+          "parlay (is_leg hook reports it; the button "
+          "flips to 'On the slip')",
+          _add60 is not None
+          and _is_leg60 is not None and _is_leg60(_m60)
+          and "On the slip" in _xbtns60b)
+    _add_leg60 = app._CARD_HOOKS.get("add_leg")
+
+    def _leg_count60():
+        return sum(1 for _mm in _mkts60 if _is_leg60(_mm))
+    _add_leg60(_m60, _v60)  # duplicate: no-op
+    _dup_ok60 = _leg_count60() == 1
+    _others60 = [(_mm, _vv) for _mm, _vv
+                 in zip(_mkts60, _vrd60)
+                 if _mm is not _m60 and not _is_leg60(_mm)][:4]
+    for _mm, _vv in _others60[:3]:
+        _add_leg60(_mm, _vv)
+    _fill_ok60 = _leg_count60() == 4
+    _add_leg60(*_others60[3])  # 5th leg: refused
+    check("build 60 tap-to-slip guards: a duplicate add "
+          "is a no-op and a 5th leg is refused (the slip "
+          "holds at most 4)",
+          _dup_ok60 and _fill_ok60
+          and _leg_count60() == 4
+          and not _is_leg60(_others60[3][0]))
+    app._CARD_DETAILS_OPEN.clear()
+
+    # (j) G4 calibration: shaped records without outcomes
+    # gate UNBUILT; the same records with outcomes joined
+    # build buckets with stated-vs-realized numbers.
+    _j_recs60 = [{
+        "pulled_at": "2026-11-10T12:00:00-05:00",
+        "markets": [
+            {"key": "j1", "sport": "nfl",
+             "market": "moneyline", "p": 0.62},
+            {"key": "j2", "sport": "nfl",
+             "market": "moneyline", "p": 0.68},
+            {"key": "j3", "sport": "nfl",
+             "market": "moneyline", "p": 0.65},
+            {"key": "j4", "sport": "nfl",
+             "market": "totals", "p": 0.55}]}]
+    _j_gate60 = _hs3.shape_calibration_volume(_j_recs60)
+    check("build 60 G4: shaped records WITHOUT outcomes "
+          "return the UNBUILT-DATA gate, never a series",
+          _j_gate60.get("gate") == "UNBUILT-DATA"
+          and "buckets" not in _j_gate60)
+    _j_recs60b = json.loads(json.dumps(_j_recs60))
+    for _jm60, _oc60 in zip(
+            _j_recs60b[0]["markets"],
+            ("won", "lost", "won", "push")):
+        _jm60["outcome"] = _oc60
+    _j_vol60 = _hs3.shape_calibration_volume(_j_recs60b)
+    _j_b60 = (_j_vol60.get("buckets") or [{}] * 10)[6]
+    check("build 60 G4: the same records with outcomes "
+          "joined build buckets — the 0.6 bucket states "
+          "mean p 0.65 against realized 2/3, pushes "
+          "counted beside",
+          _j_vol60.get("decided") == 3
+          and _j_vol60.get("won") == 2
+          and _j_vol60.get("push") == 1
+          and _j_b60.get("n") == 3
+          and _j_b60.get("mean_p") == 0.65
+          and _j_b60.get("realized") == 0.6667,
+          f"vol={_j_vol60}")
+
+    # (g) enrichment golden: a synthetic deep store with
+    # a lopsided history for a fixture NFL game's teams,
+    # driven through the pricing session.
+    _g_vs60, _g_c60 = app._price_markets_cached(
+        _rec["markets"], _rec, {})
+    _g_m60, _g_v60 = next(
+        (_m, _v) for _m, _v in zip(_rec["markets"], _g_vs60)
+        if _m.get("sport") == "nfl"
+        and _m.get("market") == "moneyline"
+        and _m.get("side") == "home"
+        and _v.get("state") == "PRICED"
+        and _v.get("p") is not None)
+    _g_engine60 = b5.run_slate(
+        {**_rec, "markets": [_g_m60]}, print_out=False)[0]
+    check("build 60 enrichment: with an EMPTY deep store "
+          "the market's verdict is identical to the "
+          "engine-only result",
+          _g_v60 == _g_engine60
+          and "deep history:" not in (
+              (_g_v60.get("note") or "")
+              + (_g_v60.get("detail") or "")))
+    _g_home60 = app.team_name(_g_m60, "home")
+    _g_away60 = app.team_name(_g_m60, "away")
+
+    def _gt60(eid, abbr, name):
+        return {"espn_id": eid, "abbr": abbr, "name": name,
+                "short": name, "location": name}
+    _g_H60 = _gt60("GH", "GH", _g_home60)
+    _g_A60 = _gt60("GA", "GA", _g_away60)
+    _g_results60 = []
+    for _i60 in range(8):
+        _opp60 = _gt60(f"GO{_i60}", f"O{_i60}",
+                       f"Opponent Team {_i60}")
+        _d60 = f"2026-09-{3 + _i60:02d}"
+        _g_results60.append(
+            {"league": "nfl", "espn_id": f"gg-h{_i60}",
+             "date": _d60, "home": _g_H60, "away": _opp60,
+             "home_score": 30, "away_score": 10,
+             "winner": "home"})
+        _g_results60.append(
+            {"league": "nfl", "espn_id": f"gg-a{_i60}",
+             "date": _d60, "home": _opp60, "away": _g_A60,
+             "home_score": 28, "away_score": 7,
+             "winner": "home"})
+    for _i60 in range(3):
+        _g_results60.append(
+            {"league": "nfl", "espn_id": f"gg-x{_i60}",
+             "date": f"2026-10-0{1 + _i60}",
+             "home": _g_H60, "away": _g_A60,
+             "home_score": 24, "away_score": 17,
+             "winner": "home"})
+    _dh60.record_results(app.deep_history_root(),
+                         _g_results60)
+    _g_sess60 = app._pricing_session([_g_m60], _rec, {})
+    app._price_session_slice(_g_sess60)
+    _g_ev60 = _g_sess60["verdicts"][0]
+    check("build 60 enrichment golden: with a lopsided "
+          "deep history loaded, the priced moneyline's "
+          "note carries 'deep history:' and its p moved "
+          "toward the loaded (home) side vs the "
+          "unenriched price",
+          "deep history:" in ((_g_ev60.get("note") or "")
+                               + (_g_ev60.get("detail")
+                                  or ""))
+          and _g_ev60.get("p") is not None
+          and _g_v60.get("p") is not None
+          and _g_ev60["p"] > _g_v60["p"],
+          f"p {_g_v60.get('p')} -> {_g_ev60.get('p')}")
+
+    # (h) settling join: synthetic ledger verdicts +
+    # synthetic deep results -> settle_ledger_from_deep_
+    # history settles them; the fold shows the outcomes.
+    _h_BOS60 = _gt60("HB", "BOS", "Boston Celtics")
+    _h_MIA60 = _gt60("HM", "MIA", "Miami Heat")
+    _dh60.record_results(
+        app.deep_history_root(),
+        [{"league": "nba", "espn_id": "hg-1",
+          "date": "2026-11-20", "home": _h_BOS60,
+          "away": _h_MIA60, "home_score": 110,
+          "away_score": 100, "winner": "home"}])
+    _h_base60 = {"sport": "nba", "fd_event_id": 9001,
+                 "market_time": "2026-11-20T19:00:00-05:00",
+                 "home": "Boston Celtics",
+                 "away": "Miami Heat", "price": -110}
+    _h_mkts60 = [
+        dict(_h_base60, fd_market_id="hm1",
+             fd_selection_id="hs1", market="moneyline",
+             side="home", line=None),
+        dict(_h_base60, fd_market_id="hm2",
+             fd_selection_id="hs2", market="moneyline",
+             side="away", line=None),
+        dict(_h_base60, fd_market_id="hm3",
+             fd_selection_id="hs3", market="spread",
+             side="home", line=-5.5),
+        dict(_h_base60, fd_market_id="hm4",
+             fd_selection_id="hs4", market="totals",
+             side="over", line=210.0)]
+    _vl.log_verdicts(
+        app.verdict_ledger_dir(),
+        "2026-11-20T12:00:00-05:00", _h_mkts60,
+        [{"p": 0.6, "verdict": "BET HERE"}] * 4,
+        ["BET NOW", "DO NOT BET", "BET NOW", "DO NOT BET"])
+    _h_res60 = app.settle_ledger_from_deep_history()
+    _h_fold60 = _vl.read_ledger(app.verdict_ledger_dir())
+    _h_out60 = [(_h_fold60.get(_vl.market_key(_m)) or {})
+                .get("outcome") for _m in _h_mkts60]
+    check("build 60 settling join: synthetic verdicts "
+          "settle from the deep archive with the expected "
+          "outcomes (moneyline won/lost, spread won, "
+          "exact-tie totals push)",
+          _h_out60 == ["won", "lost", "won", "push"]
+          and _h_res60.get("settled", 0) >= 4,
+          f"outcomes={_h_out60} res={_h_res60}")
+    check("build 60 settling join: settled entries stay "
+          "settled — a second settle pass settles none of "
+          "them again",
+          all((_h_fold60.get(_vl.market_key(_m)) or {})
+              .get("outcome") is not None
+              for _m in _h_mkts60)
+          and app.settle_ledger_from_deep_history()
+          .get("settled", 0) == 0)
 
     failed = [r for r in RESULTS if not r[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks "

@@ -3,13 +3,33 @@
 **Public name: Scare_Bets (display: Scare Bets). Internal id:
 Bet_Finder — unchanged in the Xii rename and again in the
 Scare Bets rename (2026-11-01), so on-device data carries
-over. App release: 13.4.1 (build 59) — the timezone fix:
+over. App release: 13.5.0 (build 60) — the board comes up
+near-instantly: boot pricing is progressive (the first
+slice prices and renders, the rest prices behind it) and
+the snapshot parse is deferred past first paint. A manual
+Pull stays scoped to the chosen sport, then chains the
+rest of the board sport by sport in the same worker, each
+sport keeping its own pull time. The data path is explicit
+now, with a boot fit report that says what the engine
+found on the device. Deep history — settled results back
+to 2024, pulled from ESPN's scoreboard feed into an
+on-device store — feeds the prices as a bounded lean on
+moneylines and spreads, and settles the verdict ledger.
+Cards gain real controls: an expanded card carries its
+depth as controls beneath the face, with tap-to-slip
+adding a leg to the parlay under the slip's own guards.
+The 3D instruments gain a selection side door (a pick in
+the panel expands its card on the board) and panel time
+depth. The harness now gates the phone conditions —
+packaged layout, packaged timezone, the deep-history
+store, offline results parsing — before a build ships.
+13.4.1 (build 59) underneath stands: the timezone fix:
 the pinned requirements gain the tzdata package, so the
 packaged Android Python — which ships with no system
 timezone database — can resolve America/Detroit; without
 it the app died at import (the pull-history store and the
 verdict ledger both resolve that zone at module load).
-Nothing else moves. 13.4.0 (build 58) underneath stands:
+13.4.0 (build 58) underneath stands:
 The Web of
 Everything joins the app as the Instruments panel's fifth
 segment (the same design as the space of that name,
