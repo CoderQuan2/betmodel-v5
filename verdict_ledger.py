@@ -52,6 +52,21 @@ Store layout under `store_dir`:
        "layer", "event_time", "home", "away"}
       {"kind": "outcome", "key", "settled_at", "outcome"}
     Outcome is one of "won" / "lost" / "push" / "void".
+    BUILD 61 (additive): outcome records also carry the
+    closing-line fields — "our_price" (the price on the
+    FIRST verdict issued for the key: the price the app
+    first called the market at), "closing_price" (the last
+    market price recorded for the key before settle — an
+    explicit "closing_price" / "close_price" on the result
+    wins, else the last priced verdict in the key's own
+    timeline), "closing_source" ("supplied" /
+    "ledger_last_sighting" / None), and "clv_pts"
+    (implied(closing) - implied(ours), in points — the
+    engine's own CLV convention; None when either price is
+    missing). A third record kind shares the file:
+      {"kind": "adjustment", ...} — the self-grading loop's
+    audit trail (see self_grade.py); this module only stores
+    and reads those records back, it never computes them.
     The first outcome recorded for a key wins; later outcome
     records for the same key are counted as duplicates and
     change nothing (a settled bet's result is a fact, not a
@@ -243,6 +258,55 @@ def log_verdicts(store_dir, pulled_at, markets, verdicts, layers):
     return {"logged": len(rows), "skipped": skipped}
 
 
+def clv_points(our_price, closing_price):
+    """One settled bet's closing-line value in implied-
+    probability points: implied(closing) - implied(ours).
+    Positive means the market shortened past the price the
+    app first issued its verdict at (the app beat the
+    close). None when either price is missing — an unclosed
+    bet has no CLV, never an assumed one. (Same convention
+    as the engine's CLV ledger in betmodel5.py.)"""
+    q_our = implied_prob(our_price)
+    q_close = implied_prob(closing_price)
+    if q_our is None or q_close is None:
+        return None
+    return round((q_close - q_our) * 100.0, 4)
+
+
+def _closing_fields(entry, result):
+    """The BUILD 61 closing-line fields for one outcome
+    record, from the folded entry's verdict timeline and an
+    optional explicit close on the result.
+
+    our_price: the price on the FIRST verdict issued for
+    the key (the take price — the price the app first
+    called this market at). closing_price: an explicit
+    "closing_price" / "close_price" carried by the result
+    wins ("supplied"); otherwise the last priced verdict in
+    the key's timeline — the last market price this ledger
+    recorded for the key before settle
+    ("ledger_last_sighting"). When the timeline carries no
+    price at all, closing_price and clv_pts are None and
+    the source is None: no close is invented."""
+    timeline = entry.get("timeline") or []
+    priced = [t for t in timeline if t.get("price") is not None]
+    our_price = priced[0].get("price") if priced else None
+    closing = None
+    source = None
+    for field in ("closing_price", "close_price"):
+        if (result or {}).get(field) is not None:
+            closing = result.get(field)
+            source = "supplied"
+            break
+    if closing is None and priced:
+        closing = priced[-1].get("price")
+        source = "ledger_last_sighting"
+    return {"our_price": our_price,
+            "closing_price": closing,
+            "closing_source": source,
+            "clv_pts": clv_points(our_price, closing)}
+
+
 def settle_outcomes(store_dir, results, settled_at):
     """Join outcomes onto open bets. Each result names its
     market by "key" or by the fd id triple
@@ -252,7 +316,17 @@ def settle_outcomes(store_dir, results, settled_at):
     "duplicates": n, "unknown": n} — unknown counts results
     naming a market the ledger holds no verdict for; they
     are never written (the ledger only settles its own
-    bets)."""
+    bets).
+
+    BUILD 61 (additive): each outcome record written also
+    carries the closing-line fields from _closing_fields()
+    — our first-issued price, the closing price, its
+    source, and clv_pts. A result may carry an explicit
+    "closing_price" (or "close_price"); without one, the
+    close is the last price in the key's own verdict
+    timeline. Existing records are untouched and keep
+    their meaning; folded entries expose the new fields
+    (None on pre-Build-61 outcomes)."""
     if not settled_at:
         return {"settled": 0, "duplicates": 0, "unknown": 0}
     entries = _fold(_read_records(store_dir))
@@ -282,9 +356,11 @@ def settle_outcomes(store_dir, results, settled_at):
             continue
         entries[key]["outcome"] = outcome  # first wins, also
         # within this call
-        rows.append({"kind": "outcome", "key": key,
-                     "settled_at": settled_at,
-                     "outcome": outcome})
+        row = {"kind": "outcome", "key": key,
+               "settled_at": settled_at,
+               "outcome": outcome}
+        row.update(_closing_fields(entries[key], r))
+        rows.append(row)
         settled += 1
     if rows:
         _append_records(store_dir, month, rows)
@@ -324,7 +400,11 @@ def _fold(records):
                  "away": r.get("away"),
                  "timeline": [],
                  "outcome": None,
-                 "settled_at": None}
+                 "settled_at": None,
+                 "our_price": None,
+                 "closing_price": None,
+                 "closing_source": None,
+                 "clv_pts": None}
             entries[key] = e
         e["timeline"].append({
             "at": r.get("logged_at"),
@@ -349,6 +429,12 @@ def _fold(records):
         if o is not None:
             e["outcome"] = o.get("outcome")
             e["settled_at"] = o.get("settled_at")
+            # BUILD 61 closing-line fields (None on outcome
+            # records written before they existed).
+            e["our_price"] = o.get("our_price")
+            e["closing_price"] = o.get("closing_price")
+            e["closing_source"] = o.get("closing_source")
+            e["clv_pts"] = o.get("clv_pts")
     return entries
 
 
@@ -362,6 +448,85 @@ def ledger_begins(store_dir):
     stamps = [r.get("logged_at") for r in _read_records(store_dir)
               if r.get("kind") == "verdict" and r.get("logged_at")]
     return min(stamps) if stamps else None
+
+
+# ------------------------------------------------------------------
+# BUILD 61: adjustment records + the graded-outcomes read API
+# (storage only — the computation lives in self_grade.py)
+# ------------------------------------------------------------------
+
+ADJUSTMENT_FIELDS = ("at", "league", "old_weights", "new_weights",
+                     "old_cap", "new_cap", "sample_size",
+                     "calibration_error_before",
+                     "calibration_error_after", "reason")
+
+
+def append_adjustment(store_dir, record):
+    """Append ONE self-grading adjustment record (kind
+    "adjustment") to the ledger. The record must carry
+    every field in ADJUSTMENT_FIELDS (weights are
+    {"form","venue","h2h"} dicts; caps are numbers; the
+    calibration errors are the league's error before /
+    after the adjustment, after possibly None when it
+    cannot be computed — never silently dropped). Returns
+    {"logged": 1}; raises ValueError naming the missing
+    fields when the record is incomplete, so a partial
+    audit entry can never be written."""
+    missing = [f for f in ADJUSTMENT_FIELDS if f not in record]
+    if missing:
+        raise ValueError("adjustment record missing fields: "
+                         + ", ".join(missing))
+    row = {"kind": "adjustment"}
+    row.update({k: record.get(k) for k in ADJUSTMENT_FIELDS})
+    for extra in ("mode", "note"):
+        if record.get(extra) is not None:
+            row[extra] = record.get(extra)
+    month = _month_name(_parse_ts(record["at"]))
+    _append_records(store_dir, month, [row])
+    return {"logged": 1}
+
+
+def read_adjustments(store_dir, league=None):
+    """Every adjustment record on file, chronological,
+    optionally filtered to one league. [] when none."""
+    out = [r for r in _read_records(store_dir)
+           if r.get("kind") == "adjustment"
+           and (league is None or r.get("league") == league)]
+    out.sort(key=lambda r: r.get("at") or "")
+    return out
+
+
+def graded_outcomes(store_dir):
+    """The flat graded book the self-grading loop consumes:
+    one dict per SETTLED market key, standing verdict's
+    fields plus the joined outcome and the Build 61
+    closing-line fields. "league" is the ledger's sport
+    field under the name the tuning loop uses (the same
+    value rides as "sport" too). Open (unsettled) keys are
+    excluded — grading reads settled facts only."""
+    out = []
+    for e in read_ledger(store_dir).values():
+        if e.get("outcome") is None:
+            continue
+        out.append({
+            "key": e.get("key"),
+            "league": e.get("sport"),
+            "sport": e.get("sport"),
+            "market": e.get("market"),
+            "side": e.get("side"),
+            "line": e.get("line"),
+            "layer": e.get("layer"),
+            "p": e.get("p"),
+            "price": e.get("price"),
+            "our_price": e.get("our_price"),
+            "closing_price": e.get("closing_price"),
+            "closing_source": e.get("closing_source"),
+            "clv_pts": e.get("clv_pts"),
+            "outcome": e.get("outcome"),
+            "settled_at": e.get("settled_at"),
+        })
+    out.sort(key=lambda g: g.get("settled_at") or "")
+    return out
 
 
 # ------------------------------------------------------------------
