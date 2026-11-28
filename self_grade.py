@@ -547,14 +547,18 @@ def current_weights(store_dir, league):
                 "mode": "build60",
                 "source": "build-60 constants"}
     last = records[-1]
+    weights = _clamp_weights(last.get("new_weights")
+                             or BUILD60_WEIGHTS)
+    cap = max(CAP_FLOOR, min(BUILD60_CAP,
+                             float(last.get("new_cap",
+                                            BUILD60_CAP))))
+    restored = (weights == BUILD60_WEIGHTS
+                and cap == BUILD60_CAP
+                and last.get("mode") == "restore")
     return {"league": league,
-            "weights": _clamp_weights(last.get("new_weights")
-                                      or BUILD60_WEIGHTS),
-            "cap": max(CAP_FLOOR, min(BUILD60_CAP,
-                                      float(last.get(
-                                          "new_cap",
-                                          BUILD60_CAP)))),
-            "mode": "tuned",
+            "weights": weights,
+            "cap": cap,
+            "mode": "build60-restored" if restored else "tuned",
             "source": last.get("at")}
 
 
