@@ -4374,8 +4374,8 @@ def skeleton_card(shape="C"):
     if not _PIL_OK:
         return ft.Container(bgcolor=CARD_BG, border_radius=14,
                             height=h_dp)
-    return ft.Image(src=_skeleton_png(shape), width=_CARD_DP_W,
-                    height=h_dp, fit=ft.BoxFit.FILL)
+    return ft.Image(src=_skeleton_png(shape), width=_card_dp_w(),
+                    height=_card_dp_h(h_dp), fit=ft.BoxFit.FILL)
 
 
 def skeleton_cards(n: int = 3, shape: str = "C") -> list:
@@ -4496,6 +4496,7 @@ def empty_inline(icon, headline: str, body: str = "") -> ft.Row:
                   ft.CrossAxisAlignment.START,
                   controls=[ft.Icon(icon, size=16, color=FAINT),
                             ft.Column(spacing=2, tight=True,
+                                      expand=True,
                                       controls=texts)])
 
 
@@ -4524,7 +4525,8 @@ def section_header(text: str, color: str = INK) -> ft.Container:
         content=ft.Row(spacing=8, tight=True, controls=[
             ft.Container(width=3, height=14, bgcolor=color,
                          border_radius=2),
-            ft.Text(text, size=14, color=color,
+            ft.Text(text, size=14, color=color, expand=True,
+                    overflow=ft.TextOverflow.ELLIPSIS,
                     weight=ft.FontWeight.BOLD)]))
 
 
@@ -4687,6 +4689,24 @@ _TICKET_H = 408         # Design B collapsed ticket px — 136 dp
 _CARD_DP_W = 390
 _CARD_DP_H = 59
 _TICKET_DP_H = 136
+# BUILD 62 (rendering integrity): the bitmap canvas stays at
+# its 390 dp design size above; the CONTROLS that carry it
+# scale to the live viewport instead. page.padding is 16, so
+# the usable width is W-32; _VIEWPORT tracks page.width
+# (seeded at the design width until main() reads the real
+# one) and _card_dp_w() is the one effective card width
+# every card-surface control sizes from.
+_VIEWPORT = {"w": 390}
+
+
+def _card_dp_w():
+    return min(390, max(280, (_VIEWPORT.get("w") or 390) - 32))
+
+
+def _card_dp_h(base_h):
+    """A card surface's height at the effective width —
+    scaled proportionally off its 390 dp design height."""
+    return base_h * _card_dp_w() / _CARD_DP_W
 _CARD_FONT_FILES = {
     "regular": "DejaVuSans.ttf",
     "bold": "DejaVuSans-Bold.ttf",
@@ -5500,8 +5520,8 @@ def _header_image(text, color_hex):
     fnt = _font("bold", 42)
     d.text((57, 22), _trunc(d, text, fnt, _CARD_W - 99),
            font=fnt, fill=_rgb(color_hex))
-    return ft.Image(src=_png_bytes(img), width=_CARD_DP_W,
-                    height=29, fit=ft.BoxFit.FILL)
+    return ft.Image(src=_png_bytes(img), width=_card_dp_w(),
+                    height=_card_dp_h(29), fit=ft.BoxFit.FILL)
 
 
 def _card_fallback_png(mkt, verdict, err, design="C"):
@@ -5635,7 +5655,7 @@ def _bet_now_chip(mkt, verdict):
         registry = _PULSE_TARGETS["betnow"] = {}
     registry[_card_key(mkt)] = glow
     front = ft.Container(
-        width=_CARD_DP_W, padding=10, bgcolor=CYAN_DEEP,
+        width=_card_dp_w(), padding=10, bgcolor=CYAN_DEEP,
         border=_border_all(1.5, ACCENT), border_radius=10,
         on_click=_open,
         content=ft.Column(
@@ -5646,7 +5666,7 @@ def _bet_now_chip(mkt, verdict):
                     "beat its price", size=13, color=ACCENT,
                     weight=ft.FontWeight.BOLD),
                 action]))
-    return ft.Stack(width=_CARD_DP_W, controls=[glow, front])
+    return ft.Stack(width=_card_dp_w(), controls=[glow, front])
 
 
 def bet_now_chip_for(mkt, verdict):
@@ -5720,11 +5740,11 @@ def _card_control(mkt, verdict, rec, quotes_by_game,
         y = getattr(pos, "y", None)
         if _expanded:
             if y is not None and _bar_top is not None \
-                    and y >= _bar_top:
-                if x is not None and x < _CARD_DP_W / 3:
+                    and y >= _bar_top * _card_dp_w() / _CARD_DP_W:
+                if x is not None and x < _card_dp_w() / 3:
                     _copy_label(e, _label)
                     return
-                if x is not None and x < 2 * _CARD_DP_W / 3:
+                if x is not None and x < 2 * _card_dp_w() / 3:
                     hook = _CARD_HOOKS.get("slip")
                     if hook is not None:
                         hook()
@@ -5737,8 +5757,10 @@ def _card_control(mkt, verdict, rec, quotes_by_game,
             hook()
 
     return ft.GestureDetector(
-        content=ft.Image(src=png, width=_CARD_DP_W,
-                         height=height_dp, fit=ft.BoxFit.FILL),
+        content=ft.Image(src=png, width=_card_dp_w(),
+                         height=height_dp * _card_dp_w()
+                         / _CARD_DP_W,
+                         fit=ft.BoxFit.FILL),
         on_tap=_on_tap)
 
 
@@ -5773,15 +5795,17 @@ def _depth_controls(mkt, verdict, rec, quotes_by_game,
     if _iv_sum:
         controls.append(ft.Text(
             f"Uncertainty: {_iv_sum}", size=11, color=DIM,
-            height=1.3))
+            height=1.3, max_lines=3,
+            overflow=ft.TextOverflow.ELLIPSIS))
     for title, lines in sections:
         body = [ft.Text(title, size=12, color=ACCENT,
                         weight=ft.FontWeight.BOLD)]
         for ln in lines:
             body.append(ft.Text(ln, size=11, color=DIM,
-                                height=1.3))
+                                height=1.3, max_lines=3,
+                                overflow=ft.TextOverflow.ELLIPSIS))
         controls.append(ft.Container(
-            width=_CARD_DP_W, border=_border_all(1, BORDER),
+            width=_card_dp_w(), border=_border_all(1, BORDER),
             border_radius=8, padding=10,
             content=ft.Column(spacing=3, tight=True,
                               controls=body)))
@@ -5899,9 +5923,9 @@ def build_card_safe(mkt: dict, verdict: dict, rec: dict,
             return ft.Image(
                 src=_card_fallback_png(mkt, verdict, err,
                                        design=design),
-                width=_CARD_DP_W,
-                height=(_TICKET_DP_H if design == "B"
-                        else _CARD_DP_H),
+                width=_card_dp_w(),
+                height=_card_dp_h(_TICKET_DP_H if design == "B"
+                                  else _CARD_DP_H),
                 fit=ft.BoxFit.FILL)
         except Exception:
             return ft.Text(
@@ -6097,7 +6121,7 @@ def build_xii_charts(entries: list, zoom: float = 1.0,
                    height=1.3)]
     if on_zoom is not None:
         # chart zoom is a PRIMARY-weight action (Pilot 9c)
-        out.append(ft.Row(spacing=6, controls=[
+        out.append(ft.Row(spacing=6, wrap=True, controls=[
             primary_button("− Zoom",
                            lambda e: on_zoom(1 / 1.25)),
             secondary_button("Reset", lambda e: on_zoom(0)),
@@ -6737,7 +6761,7 @@ def build_viewer_sheet(title, stamp, zoom, body, on_zoom=None,
                                tooltip="Close the viewer",
                                on_click=on_close)])]
     if on_zoom is not None:
-        controls.append(ft.Row(spacing=6, controls=[
+        controls.append(ft.Row(spacing=6, wrap=True, controls=[
             secondary_button("− Zoom",
                              lambda e: on_zoom(1 / 1.25)),
             secondary_button("Reset",
@@ -7074,7 +7098,7 @@ def ledger_header():
         padding=ft.Padding(left=8, right=8, top=4, bottom=4),
         border=ft.Border(bottom=ft.BorderSide(1, BORDER)),
         content=ft.Row(spacing=6, controls=[
-            ft.Text("DATE", size=10, color=FAINT, width=64,
+            ft.Text("DATE", size=10, color=FAINT, width=56,
                     weight=ft.FontWeight.BOLD),
             ft.Text("BET", size=10, color=FAINT, expand=True,
                     weight=ft.FontWeight.BOLD),
@@ -7084,7 +7108,7 @@ def ledger_header():
             ft.Text("GRADE", size=10, color=FAINT, width=42,
                     text_align=ft.TextAlign.CENTER,
                     weight=ft.FontWeight.BOLD),
-            ft.Text("RESULT", size=10, color=FAINT, width=78,
+            ft.Text("RESULT", size=10, color=FAINT, width=64,
                     text_align=ft.TextAlign.CENTER,
                     weight=ft.FontWeight.BOLD),
             ft.Text("P/L", size=10, color=FAINT, width=58,
@@ -7105,7 +7129,7 @@ def ledger_row(date, bet, odds, grade, result, pl, zebra=False,
             vertical_alignment=ft.CrossAxisAlignment.START,
             controls=[
                 ft.Text(date or "—", size=11, color=DIM,
-                        width=64),
+                        width=56),
                 ft.Column(spacing=1, expand=True,
                           controls=bet_cell),
                 ft.Text(odds or "—", size=12, color=INK,
@@ -7114,7 +7138,7 @@ def ledger_row(date, bet, odds, grade, result, pl, zebra=False,
                 ft.Text(grade or "—", size=12, color=DIM,
                         width=42,
                         text_align=ft.TextAlign.CENTER),
-                ft.Container(width=78,
+                ft.Container(width=64,
                              alignment=ft.Alignment(0, 0),
                              content=result_pill(result)),
                 ft.Text(pl or "—", size=12,
@@ -7143,6 +7167,11 @@ def main(page: ft.Page):
     page.padding = 16   # artist spacing grid: screen padding 16dp
     page.spacing = 8
     page.scroll = ft.ScrollMode.AUTO
+    # BUILD 62: seed the card-width viewport tracker from the
+    # real page width (render_cards and the resize handler
+    # keep it synced from here on).
+    if getattr(page, "width", None):
+        _VIEWPORT["w"] = page.width
     # v12.1 feel layer: sound + haptic services register first,
     # so every handler below can fire them from the first tap.
     register_sounds(page)
@@ -7537,7 +7566,8 @@ def main(page: ft.Page):
 
     # ---------------- Cards ----------------
 
-    cards_count = ft.Text("", size=11, color=FAINT)
+    cards_count = ft.Text("", size=11, color=FAINT, expand=True,
+                          overflow=ft.TextOverflow.ELLIPSIS)
     # v12.7.1 render receipt: the board band states how many
     # cards the last render_cards actually appended — the
     # server-side truth, readable in any Pilot screenshot.
@@ -7566,12 +7596,12 @@ def main(page: ft.Page):
         render_cards()
 
     sport_view_dd = ft.Dropdown(
-        value=state["sport_view"], width=190,
+        value=state["sport_view"], width=150,
         options=[ft.DropdownOption(key="all",
                                    text="All sports")],
         on_select=on_sport_view)
     show_dd = ft.Dropdown(
-        value=state["show"], width=200,
+        value=state["show"], width=160,
         options=[ft.DropdownOption(key=k, text=t)
                  for k, t in SHOW_MODES],
         on_select=on_show)
@@ -7798,7 +7828,10 @@ def main(page: ft.Page):
                 (state["slate"] or {}).get("markets", []))
             uni_search_results.controls = [
                 ft.TextButton(
-                    f"Go to: {bet_name(h['market'], None)['slip_label']}",
+                    content=ft.Text(
+                        f"Go to: {bet_name(h['market'], None)['slip_label']}",
+                        overflow=ft.TextOverflow.ELLIPSIS,
+                        max_lines=1),
                     icon=ft.Icons.MY_LOCATION,
                     on_click=lambda _e, k=h["key"]:
                     _selection_from_3d({"market_key": k}))
@@ -7891,6 +7924,8 @@ def main(page: ft.Page):
         # bulk patch, then a deferred Timer re-ship of the
         # same patch a beat later) is retired with it.
         with _UPDATE_LOCK:
+            if getattr(page, "width", None):
+                _VIEWPORT["w"] = page.width
             rec = state["slate"]
             # BUILD 60: a pending exact jump (panel point /
             # 3D selection) expands its card on this render —
@@ -7910,6 +7945,10 @@ def main(page: ft.Page):
                         "Tap Pull — until a live pull lands, "
                         "every market is UNVERIFIED, never "
                         "assumed."))
+                    # BUILD 62: FAB compensation spacer (as
+                    # on the populated path below).
+                    cards_list.controls.append(
+                        ft.Container(height=56))
 
                 def _finish_empty():
                     cards_receipt.value = (
@@ -8005,7 +8044,11 @@ def main(page: ft.Page):
                                               .BOLD)] + [
                                           ft.Text(_al, size=11,
                                                   color=DIM,
-                                                  height=1.3)
+                                                  height=1.3,
+                                                  max_lines=2,
+                                                  overflow=ft
+                                                  .TextOverflow
+                                                  .ELLIPSIS)
                                           for _al in
                                           state["follow_alerts"]
                                           [:6]])))
@@ -8108,6 +8151,10 @@ def main(page: ft.Page):
             # (_settle_in) are untouched: they move whole
             # views, never cards.
             state.pop("animate_next", False)
+            # BUILD 62: FAB compensation — a trailing spacer
+            # so the back-to-top floating button never covers
+            # the last card on the board.
+            ordered.append(ft.Container(height=56))
             _receipt_text = (
                 f"Rendered: {_n_rendered} cards on this "
                 f"board")
@@ -8157,6 +8204,10 @@ def main(page: ft.Page):
                         detail_pane.visible = True
                     else:
                         detail_pane.visible = False
+                    # BUILD 62: the two-pane wrapper itself
+                    # only allocates at the wide breakpoint —
+                    # on a phone the board gets the full row.
+                    detail_wrapper.visible = bool(_wide)
                 except Exception:
                     pass
 
@@ -8828,7 +8879,9 @@ def main(page: ft.Page):
         return ft.Row(spacing=8, controls=[
             ft.Container(width=110, content=ft.Text(
                 label, size=11, color=label_color)),
-            ft.Text(value, size=value_size, color=INK)])
+            ft.Text(value, size=value_size, color=INK,
+                    expand=True,
+                    overflow=ft.TextOverflow.ELLIPSIS)])
 
     def render_parse():
         with _UPDATE_LOCK:
@@ -9153,7 +9206,7 @@ def main(page: ft.Page):
                     "Confirm: you placed exactly these legs on "
                     "FanDuel at the prices above?",
                     size=12, color=INK, weight=ft.FontWeight.BOLD))
-                rows.append(ft.Row(spacing=8, controls=[
+                rows.append(ft.Row(spacing=8, wrap=True, controls=[
                     primary_button(
                         "Yes — mark it placed",
                         lambda _e: _protected_mark(legs, total_units,
@@ -9322,14 +9375,22 @@ def main(page: ft.Page):
                             ft.MainAxisAlignment.SPACE_BETWEEN,
                             controls=[
                                 ft.Column(spacing=2, tight=True,
+                                          expand=True,
                                           controls=[
                                               ft.Text(
                                                   _nm["selection"],
                                                   size=13, color=INK,
+                                                  max_lines=1,
+                                                  overflow=ft
+                                                  .TextOverflow
+                                                  .ELLIPSIS,
                                                   weight=ft.FontWeight
                                                   .BOLD),
                                               ft.Text(meta, size=11,
-                                                      color=DIM)]),
+                                                      color=DIM,
+                                                      overflow=ft
+                                                      .TextOverflow
+                                                      .ELLIPSIS)]),
                                 ft.IconButton(
                                     icon=ft.Icons.CLOSE, icon_size=16,
                                     icon_color=FAINT, width=40,
@@ -9371,7 +9432,7 @@ def main(page: ft.Page):
                 avail = [(i, m, v) for i, (m, v) in enumerate(options)
                          if id(m) not in in_legs]
                 dd = ft.Dropdown(
-                    value=None, width=float("inf"),
+                    value=None, expand=True,
                     options=[ft.DropdownOption(
                         key=str(i),
                         text=bet_name(m, v)["slip_label"])
@@ -9381,7 +9442,8 @@ def main(page: ft.Page):
                 parlay_view.controls.append(ft.Row(spacing=8, controls=[
                     dd, ft.Button("Add leg", on_click=on_add_leg)]))
                 parlay_view.controls.append(parlay_msg)
-            parlay_view.controls.append(ft.Row(spacing=8, controls=[
+            parlay_view.controls.append(ft.Row(
+                spacing=8, wrap=True, controls=[
                 ft.TextField(
                     label="Bankroll $ — for Kelly $ sizing",
                     value=state["bankroll"], width=220,
@@ -9392,7 +9454,8 @@ def main(page: ft.Page):
                           on_click=lambda _e: render_parlay())]))
             # BUILD 61 (§8e): stake for the live payout
             # preview + the slip undo button.
-            parlay_view.controls.append(ft.Row(spacing=8, controls=[
+            parlay_view.controls.append(ft.Row(
+                spacing=8, wrap=True, controls=[
                 ft.TextField(
                     label="Stake $ — payout preview",
                     value=state["slip_stake"], width=220,
@@ -10711,7 +10774,7 @@ def main(page: ft.Page):
                                ft.Text("Analysis only. The app point "
                                        "at the number — you make the "
                                        "call.", size=11, color=WARN,
-                                       height=1.35)])]))
+                                       height=1.35, expand=True)])]))
             # BUILD 61 (§1): the persisted on-device boot
             # report, with its recording timestamp — measured
             # values labelled measured, read back from app
@@ -10762,7 +10825,9 @@ def main(page: ft.Page):
                         ctrls.append(ft.Text(
                             f"{lg} last adjustment: "
                             f"{a.get('reason')}",
-                            size=11, color=FAINT, height=1.3))
+                            size=11, color=FAINT, height=1.3,
+                            max_lines=2,
+                            overflow=ft.TextOverflow.ELLIPSIS))
             games = data.get("followed_games") or []
             ctrls.append(ft.Text(
                 "Followed teams playing", size=13, color=INK,
@@ -10775,7 +10840,9 @@ def main(page: ft.Page):
                     if label not in seen:
                         seen.add(label)
                         ctrls.append(ft.Text(
-                            label, size=12, color=DIM))
+                            label, size=12, color=DIM,
+                            max_lines=2,
+                            overflow=ft.TextOverflow.ELLIPSIS))
             else:
                 ctrls.append(ft.Text(
                     "No followed teams on today's board — "
@@ -10797,7 +10864,9 @@ def main(page: ft.Page):
                     ctrls.append(ft.Text(
                         f"{bet_name(m, v)['slip_label']} — "
                         f"edge {e:+.1f} pts",
-                        size=12, color=DIM, height=1.3))
+                        size=12, color=DIM, height=1.3,
+                        max_lines=2,
+                        overflow=ft.TextOverflow.ELLIPSIS))
             else:
                 ctrls.append(ft.Text(
                     "No priced edges on the current board.",
@@ -11308,7 +11377,8 @@ def main(page: ft.Page):
                 continue
             v = b5.stock_quote_view(bundle)
             pct = v["pct_change"]
-            out.append(ft.Row(spacing=8, vertical_alignment=
+            out.append(ft.Row(spacing=8, wrap=True,
+                              vertical_alignment=
                               ft.CrossAxisAlignment.CENTER,
                               controls=[
                 ft.Text(sym, size=14, color=INK,
@@ -11586,7 +11656,8 @@ def main(page: ft.Page):
                 label="Avg cost", width=110, text_size=13,
                 value=(f"{held['avg_cost']:g}"
                        if held.get("avg_cost") else ""))
-            rows = [ft.Row(spacing=8, vertical_alignment=
+            rows = [ft.Row(spacing=8, wrap=True,
+                           vertical_alignment=
                            ft.CrossAxisAlignment.CENTER,
                            controls=[
                 ft.Text(sym, size=14, color=INK,
@@ -11998,7 +12069,10 @@ def main(page: ft.Page):
                             .MainAxisAlignment.SPACE_BETWEEN,
                             controls=[
                                 ft.Text(inst["name"], size=14,
-                                        color=INK, weight=ft
+                                        color=INK, expand=True,
+                                        overflow=ft.TextOverflow
+                                        .ELLIPSIS,
+                                        weight=ft
                                         .FontWeight.BOLD),
                                 ft.Button(
                                     "Open",
@@ -12361,7 +12435,7 @@ def main(page: ft.Page):
             content=ft.Column(spacing=8, tight=True, controls=[
                 ft.Row(spacing=8, controls=[
                     ft.Dropdown(
-                        value=state["chosen_sport"], width=210,
+                        value=state["chosen_sport"], width=160,
                         options=[ft.DropdownOption(
                             key=k,
                             text=SPORT_LABELS.get(k, k.upper()))
@@ -12381,12 +12455,13 @@ def main(page: ft.Page):
                         options=[ft.DropdownOption(key=k, text=t)
                                  for k, t in SORT_MODES],
                         on_select=on_sort),
-                    cards_count, cards_receipt]),
+                    cards_count]),
+                cards_receipt,
                 # v12.4: the filter dropdowns — "Board shows"
                 # (which sport of the accumulated board is on
                 # screen) and "Show" (which markets pass),
                 # where the switch wall used to live.
-                ft.Row(spacing=8, controls=[
+                ft.Row(spacing=8, wrap=True, controls=[
                     ft.Icon(ft.Icons.TUNE, size=18, color=ACCENT),
                     sport_view_dd,
                     show_dd]),
@@ -12399,6 +12474,12 @@ def main(page: ft.Page):
     # wide breakpoint; below it the board is the single
     # column it has always been (inline expansion stands).
     detail_pane = ft.Column(spacing=6, visible=False)
+    # BUILD 62: the detail wrapper is a named reference so
+    # render_cards' finish step can stop it allocating half
+    # the row on phone widths (visible only >= 1200 dp).
+    detail_wrapper = ft.Column(spacing=6, expand=2,
+                               visible=False,
+                               controls=[detail_pane])
     uni_search_results = ft.Column(spacing=4)
     cards_view.controls = [ft.Row(
         spacing=10, vertical_alignment=ft.CrossAxisAlignment.START,
@@ -12407,8 +12488,18 @@ def main(page: ft.Page):
                       controls=_board_controls[:1]
                       + [uni_search_results]
                       + _board_controls[1:]),
-            ft.Column(spacing=6, expand=2,
-                      controls=[detail_pane])])]
+            detail_wrapper])]
+
+    def _on_resized(_e=None):
+        # BUILD 62: a viewport change re-syncs the card-width
+        # tracker and re-renders the board — card widths and
+        # the two-pane breakpoint follow the live width with
+        # no manual refresh.
+        if getattr(page, "width", None):
+            _VIEWPORT["w"] = page.width
+        render_cards()
+
+    page.on_resized = _on_resized
     board_view.controls = [
         screen_title("Board",
                      "Every checked market on the current pull."),

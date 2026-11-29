@@ -62,6 +62,11 @@ class FakePage:
         self.overlay = []
         self.navigation_bar = None
         self.services = []
+        # BUILD 62: the viewport the app reads — main()
+        # seeds its card-width tracker from page.width and
+        # registers page.on_resized; tests drive both.
+        self.width = 390
+        self.on_resized = None
         self.title = None
         self.bgcolor = None
         self.theme_mode = None
@@ -5189,6 +5194,414 @@ print("KEYS", history_store.DETROIT.key,
           bool(_local61) and all(
               f'"{m}.py"' in _escb61 for m in _local61),
           f"local={sorted(_local61)}")
+
+    # ---------- build 62 gate (rendering integrity) ----------
+    # The bitmap canvas stays at its 390 dp design size; the
+    # CONTROLS scale to the live viewport (usable width is
+    # page.width - 32 at the app's 16 dp page padding). These
+    # checks drive a fresh boot through FakePage.width +
+    # page.on_resized exactly as a device resize would.
+    _vw62 = app._VIEWPORT["w"]
+    _dp62 = {}
+    for _w62 in (320, 360, 390, 430, 200, 2000):
+        app._VIEWPORT["w"] = _w62
+        _dp62[_w62] = app._card_dp_w()
+    app._VIEWPORT["w"] = _vw62
+    check("build 62 viewport tracker: _card_dp_w clamps the "
+          "usable width (288@320, 328@360, 358@390, 390@430, "
+          "280 floor, 390 cap)",
+          _dp62 == {320: 288, 360: 328, 390: 358, 430: 390,
+                    200: 280, 2000: 390},
+          f"dp={_dp62}")
+
+    app.save_follows({"teams": ["Georgia Tech"],
+                      "players": []})
+    page62 = FakePage()
+    page62.width = 320
+    # The gate boot must stay offline: the build-60 sections
+    # above recorded synthetic results into the real
+    # deep-history store, so a fresh boot's deep-history
+    # worker would attempt its live incremental fetch (the
+    # worker's documented harness-safe path is the empty
+    # store — point the root at one for this boot only).
+    _dh_root62 = app.deep_history_root
+    app.deep_history_root = lambda: tempfile.mkdtemp(
+        prefix="betfi62-empty-deep-")
+    try:
+        app.main(page62)
+    finally:
+        app.deep_history_root = _dh_root62
+    check("build 62 FakePage: main() registers a resize "
+          "handler on the page",
+          callable(getattr(page62, "on_resized", None)))
+    _sw62 = page62.controls[1]
+    _board62 = _sw62.content
+    # The §8a restore can boot this page on the finds
+    # segment; drive the board segment to All cards so the
+    # switcher hosts cards_view before measuring it.
+    _bseg62 = next(c for c in walk(_board62)
+                   if type(c).__name__ == "SegmentedButton")
+    _bseg62.on_change(SimpleNamespace(
+        control=SimpleNamespace(selected={"all"})))
+    _bsw62 = [c for c in walk(_board62)
+              if type(c).__name__ == "AnimatedSwitcher"]
+    _cv62 = _bsw62[0].content
+    _wrap62 = _cv62.controls[0].controls[1]
+    _pane62 = _wrap62.controls[0]
+
+    def _cards_list62():
+        for c in walk(_cv62):
+            if type(c).__name__ == "Column" and any(
+                    type(x).__name__ == "GestureDetector"
+                    for x in getattr(c, "controls", []) or []):
+                return c
+        return None
+
+    def _num_widths62(root):
+        out = []
+        for c in walk(root):
+            w = getattr(c, "width", None)
+            if isinstance(w, (int, float)) \
+                    and abs(w) != float("inf"):
+                out.append(w)
+        return out
+
+    _exp62 = {320: 288, 360: 328, 390: 358, 430: 390}
+    _fit62 = True
+    _detw62 = {}
+    for _w62, _e62 in _exp62.items():
+        page62.width = _w62
+        page62.on_resized(None)
+        _cl62 = _cards_list62()
+        _dets62 = [c for c in walk(_cl62)
+                   if type(c).__name__ == "GestureDetector"]
+        _detw62[_w62] = sorted({c.content.width
+                                for c in _dets62})
+        _fit62 = _fit62 and bool(_dets62) and all(
+            c.content.width == _e62 for c in _dets62) and all(
+            w <= _w62 - 32 for w in _num_widths62(_cl62))
+    check("build 62 card widths fit the viewport at "
+          "320/360/390/430: every card face sits at the "
+          "effective width and no control in the list is "
+          "wider than W-32",
+          _fit62, f"widths={_detw62}")
+    _cl62 = _cards_list62()
+    check("build 62 FAB compensation: the cards list ends "
+          "with a spacer at least 48 dp tall so the "
+          "back-to-top button never covers the last card",
+          type(_cl62.controls[-1]).__name__ == "Container"
+          and (_cl62.controls[-1].height or 0) >= 48,
+          f"last={type(_cl62.controls[-1]).__name__} "
+          f"h={getattr(_cl62.controls[-1], 'height', None)}")
+
+    # depth controls fit too, on the narrowest viewport.
+    # The gate page inherits the §8a-restored board filters
+    # (Show / sport view) — reset both to All through their
+    # own dropdowns so the fixture's first market is on the
+    # board to expand.
+    for _d62 in [c for c in walk(_cv62)
+                 if type(c).__name__ == "Dropdown"]:
+        _keys62 = [o.key for o in (_d62.options or [])]
+        if _keys62 == [k for k, _t in app.SHOW_MODES] \
+                or (_keys62[:1] == ["all"]
+                    and "golden" not in _keys62
+                    and len(_keys62) <= 4):
+            _d62.on_select(SimpleNamespace(
+                control=SimpleNamespace(value="all")))
+    page62.width = 320
+    page62.on_resized(None)
+    app._CARD_DETAILS_OPEN.add(app._card_key(_rec["markets"][0]))
+    page62.on_resized(None)
+    _cl62 = _cards_list62()
+    _depth62 = [c for c in walk(_cl62)
+                if type(c).__name__ == "Container"
+                and isinstance(getattr(c, "width", None),
+                               (int, float))]
+    check("build 62 depth controls fit at 320: an expanded "
+          "card's depth sections sit at the effective width "
+          "and nothing in the list exceeds 288",
+          bool(_depth62) and all(
+              c.width == 288 for c in _depth62) and all(
+              w <= 288 for w in _num_widths62(_cl62)),
+          f"depth={[c.width for c in _depth62]}")
+    check("build 62 two-pane allocation: the detail wrapper "
+          "stays hidden at phone width even with a card "
+          "expanded",
+          _wrap62.visible is False and _pane62.visible is False)
+    page62.width = 1300
+    page62.on_resized(None)
+    check("build 62 two-pane allocation: at >=1200 the "
+          "wrapper allocates and the pane fills with the "
+          "expanded card's depth — driven by on_resized "
+          "alone, no manual render",
+          _wrap62.visible is True and _pane62.visible is True
+          and len(_pane62.controls) >= 2,
+          f"wrap={_wrap62.visible} pane={_pane62.visible} "
+          f"n={len(_pane62.controls)}")
+    page62.width = 800
+    page62.on_resized(None)
+    check("build 62 resize breakpoint: dropping back below "
+          "1200 through on_resized hides the wrapper again",
+          _wrap62.visible is False and _pane62.visible is False)
+    app._CARD_DETAILS_OPEN.discard(
+        app._card_key(_rec["markets"][0]))
+
+    # images regression guard: every card-family image
+    # carries width + height + fit at the effective width
+    page62.width = 320
+    page62.on_resized(None)
+    _imgs62 = [c for c in walk(_board62)
+               if type(c).__name__ == "Image"]
+    _sk62 = app.skeleton_card()
+    _hi62 = app._header_image("NFL · 3 markets", app.INK)
+    check("build 62 images regression guard: every image "
+          "on the board carries width, height and fit; the "
+          "skeleton and section-header images scale to the "
+          "effective width with proportional heights",
+          bool(_imgs62) and all(
+              i.width and i.height and i.fit is not None
+              for i in _imgs62)
+          and _sk62.width == 288 and _sk62.fit is not None
+          and abs(_sk62.height - 59 * 288 / 390) < 0.6
+          and _hi62.width == 288
+          and abs(_hi62.height - 29 * 288 / 390) < 0.6,
+          f"sk={_sk62.width}x{_sk62.height} "
+          f"hi={_hi62.width}x{_hi62.height}")
+
+    # search results truncate (TextButton carrying an
+    # ellipsizing single-line Text)
+    _sf62 = next(c for c in walk(_cv62)
+                 if type(c).__name__ == "TextField"
+                 and "Search teams" in (
+                     getattr(c, "hint_text", "") or ""))
+    _sf62.on_change(SimpleNamespace(
+        control=SimpleNamespace(value="green")))
+    _uni62 = next(c for c in walk(_cv62)
+                  if type(c).__name__ == "Column" and any(
+                      type(x).__name__ == "TextButton"
+                      for x in getattr(c, "controls", []) or []))
+    check("build 62 search results truncate: each result "
+          "is a TextButton whose content Text ellipsizes "
+          "on one line",
+          bool(_uni62.controls) and all(
+              type(getattr(b, "content", None)).__name__
+              == "Text"
+              and b.content.overflow
+              == ft.TextOverflow.ELLIPSIS
+              and b.content.max_lines == 1
+              for b in _uni62.controls),
+          f"n={len(_uni62.controls)}")
+
+    # parlay: picker expands (no infinite width), leg rows
+    # ellipsize, money rows wrap
+    page62.navigation_bar.on_change(SimpleNamespace(
+        control=SimpleNamespace(selected_index=1)))
+    _slip62 = _sw62.content
+    _ssw62 = [c for c in walk(_slip62)
+              if type(c).__name__ == "AnimatedSwitcher"]
+    _seg62 = next(c for c in walk(_slip62)
+                  if type(c).__name__ == "SegmentedButton")
+    _seg62.on_change(SimpleNamespace(
+        control=SimpleNamespace(selected={"parlay"})))
+    _pv62 = _ssw62[0].content
+    _dd62 = next(c for c in walk(_pv62)
+                 if type(c).__name__ == "Dropdown"
+                 and (c.options or []))
+    check("build 62 parlay picker: the leg dropdown "
+          "expands to its row instead of claiming infinite "
+          "width",
+          _dd62.expand is True
+          and _dd62.width != float("inf"),
+          f"expand={_dd62.expand} width={_dd62.width}")
+    _opts62 = [(o.key, o.text or "") for o in _dd62.options]
+    _opts62.sort(key=lambda t: (
+        "Player Props" not in t[1], -len(t[1])))
+    _dd62.value = _opts62[0][0]
+    _dd62.on_select(SimpleNamespace(control=_dd62))
+    _add62 = next(c for c in walk(_pv62)
+                  if type(c).__name__ == "Button"
+                  and getattr(c, "content", None) == "Add leg")
+    _add62.on_click(SimpleNamespace())
+    _legs62 = [c for c in walk(_pv62)
+               if type(c).__name__ == "Row" and any(
+                   type(x).__name__ == "IconButton"
+                   for x in getattr(c, "controls", []) or [])]
+    _legok62 = bool(_legs62)
+    for _r62 in _legs62:
+        _col62 = _r62.controls[0]
+        _sel62, _meta62 = _col62.controls[0], _col62.controls[1]
+        _legok62 = _legok62 and _col62.expand is True \
+            and _sel62.overflow == ft.TextOverflow.ELLIPSIS \
+            and _sel62.max_lines == 1 \
+            and _meta62.overflow == ft.TextOverflow.ELLIPSIS
+    check("build 62 parlay leg rows: the text column "
+          "expands; the selection ellipsizes on one line "
+          "and the meta line ellipsizes (longest label on "
+          "the pull added as the leg)",
+          _legok62, f"legs={len(_legs62)} pick={_opts62[0][1]!r}")
+    _money62 = [c for c in walk(_pv62)
+                if type(c).__name__ == "Row" and any(
+                    type(x).__name__ == "TextField"
+                    for x in getattr(c, "controls", []) or [])]
+    check("build 62 parlay money rows: bankroll and stake "
+          "rows wrap",
+          len(_money62) >= 2 and all(
+              r.wrap for r in _money62),
+          f"wraps={[r.wrap for r in _money62]}")
+
+    # _kv_row discipline, exercised in the Dev tree (every
+    # identity row is a _kv_row; the Storage value is a
+    # long unbroken path token)
+    page62.navigation_bar.on_change(SimpleNamespace(
+        control=SimpleNamespace(selected_index=4)))
+    _tile62 = next(c for c in walk(_sw62.content)
+                   if type(c).__name__ == "ListTile"
+                   and getattr(getattr(c, "title", None),
+                               "value", None) == "Dev")
+    _tile62.on_click(SimpleNamespace())
+    _kv62 = [c for c in walk(_sw62.content)
+             if type(c).__name__ == "Row"
+             and getattr(c, "controls", None)
+             and type(c.controls[0]).__name__ == "Container"
+             and getattr(c.controls[0], "width", None) == 110]
+    check("build 62 _kv_row discipline: every Dev identity "
+          "row's value Text expands and ellipsizes, so a "
+          "long unbroken value can never push the row out",
+          len(_kv62) >= 8 and all(
+              c.controls[1].expand is True
+              and c.controls[1].overflow
+              == ft.TextOverflow.ELLIPSIS
+              for c in _kv62),
+          f"kv={len(_kv62)}")
+    _cred62 = [c for c in walk(_sw62.content)
+               if type(c).__name__ == "Text"
+               and (c.value or "").startswith("Analysis only")]
+    check("build 62 Dev credit row: the analysis-only line "
+          "expands beside its icon",
+          bool(_cred62) and all(
+              c.expand is True for c in _cred62))
+
+    # brief wrap bounds at 320 (followed-game labels and
+    # strongest-edge lines carry max_lines=2 + ELLIPSIS)
+    page62.width = 320
+    page62.navigation_bar.on_change(SimpleNamespace(
+        control=SimpleNamespace(selected_index=6)))
+    _bt62 = [c for c in walk(_sw62.content)
+             if type(c).__name__ == "Text"]
+    _fol62 = [c for c in _bt62 if " at " in (c.value or "")
+              and c.size == 12]
+    _edge62 = [c for c in _bt62
+               if "edge " in (c.value or "")
+               and "pts" in (c.value or "")]
+    check("build 62 brief bounds at 320: followed-game "
+          "labels and strongest-edge lines cap at two "
+          "ellipsized lines",
+          bool(_fol62) and bool(_edge62) and all(
+              c.max_lines == 2
+              and c.overflow == ft.TextOverflow.ELLIPSIS
+              for c in _fol62 + _edge62),
+          f"fol={len(_fol62)} edge={len(_edge62)}")
+    _ss62i = _src.index('"Followed sides"')
+    _strip_src62 = _src[_ss62i:_src.index("[:6]]", _ss62i)]
+    check("build 62 follow-alert strip: the strip's line "
+          "Texts cap at two ellipsized lines (source-pinned "
+          "— the strip only renders with live follow alerts "
+          "on file)",
+          "max_lines=2" in _strip_src62
+          and "ELLIPSIS" in _strip_src62)
+    _conf_src62 = _src[_src.index("Confirm: you placed "
+                                  "exactly these legs"):]
+    _conf_src62 = _conf_src62[:_conf_src62.index("secondary_button")]
+    check("build 62 protected confirm row: the Yes / Not "
+          "yet row wraps (source-pinned — the row only "
+          "renders mid-confirmation)",
+          "wrap=True" in _conf_src62)
+
+    # generic row fixed-width budget over every
+    # destination tree at 320 and 360: a non-wrapping,
+    # non-scrolling row with no expanding or container
+    # child may not claim more fixed width than W-32
+    def _budget_bad62(root, budget):
+        bad = []
+        for c in walk(root):
+            if type(c).__name__ != "Row":
+                continue
+            if getattr(c, "wrap", None):
+                continue
+            if getattr(c, "scroll", None) is not None:
+                continue
+            kids = getattr(c, "controls", []) or []
+            if any(getattr(k, "expand", None) for k in kids):
+                continue
+            if any(type(k).__name__ in (
+                    "Column", "Row", "Stack", "ResponsiveRow")
+                    for k in kids):
+                continue
+            fixed = sum(
+                w for k in kids
+                for w in [getattr(k, "width", None)]
+                if isinstance(w, (int, float))
+                and abs(w) != float("inf"))
+            fixed += (getattr(c, "spacing", 0) or 0) \
+                * max(0, len(kids) - 1)
+            if fixed > budget:
+                bad.append(fixed)
+        return bad
+
+    _bad62 = []
+    for _w62 in (320, 360):
+        page62.width = _w62
+        page62.on_resized(None)
+        for _idx62 in range(7):
+            page62.navigation_bar.on_change(SimpleNamespace(
+                control=SimpleNamespace(
+                    selected_index=_idx62)))
+            _bad62 += [(_w62, _idx62, b) for b in
+                       _budget_bad62(_sw62.content, _w62 - 32)]
+            if _idx62 == 0:
+                _bs62 = next(
+                    c for c in walk(_sw62.content)
+                    if type(c).__name__ == "SegmentedButton")
+                _bs62.on_change(SimpleNamespace(
+                    control=SimpleNamespace(
+                        selected={"finds"})))
+                _bad62 += [(_w62, "finds", b) for b in
+                           _budget_bad62(_sw62.content,
+                                         _w62 - 32)]
+                _bs62.on_change(SimpleNamespace(
+                    control=SimpleNamespace(
+                        selected={"all"})))
+            if _idx62 == 1:
+                _ss62 = next(
+                    c for c in walk(_sw62.content)
+                    if type(c).__name__ == "SegmentedButton")
+                for _tool62 in ("parse", "parlay", "solver"):
+                    _ss62.on_change(SimpleNamespace(
+                        control=SimpleNamespace(
+                            selected={_tool62})))
+                    _bad62 += [(_w62, _tool62, b) for b in
+                               _budget_bad62(_sw62.content,
+                                             _w62 - 32)]
+            if _idx62 == 5:
+                _st62 = next(
+                    (c for c in walk(_sw62.content)
+                     if type(c).__name__ == "SegmentedButton"),
+                    None)
+                if _st62 is not None:
+                    for _opt62 in ("tape", "matrix", "chain",
+                                   "holdings"):
+                        _st62.on_change(SimpleNamespace(
+                            control=SimpleNamespace(
+                                selected={_opt62})))
+                        _bad62 += [(_w62, _opt62, b) for b in
+                                   _budget_bad62(
+                                       _sw62.content, _w62 - 32)]
+    check("build 62 row fixed-width budget: no destination "
+          "tree carries a rigid row wider than the usable "
+          "width at 320 or 360",
+          not _bad62, f"bad={_bad62[:6]}")
+    page62.width = 390
+    page62.on_resized(None)
 
 
     failed = [r for r in RESULTS if not r[1]]
