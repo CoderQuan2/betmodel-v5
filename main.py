@@ -8272,6 +8272,12 @@ def main(page: ft.Page):
             status.value = (f"Pull failed on this device: "
                             f"{type(e).__name__}: {e}")
             try:
+                # BUILD 62: never strand the board on the
+                # skeleton cards set at pull start — re-render
+                # the last good slate so the failure text sits
+                # over a usable board (the header Pull buttons
+                # are the retry).
+                render_cards()
                 with _UPDATE_LOCK:
                     page.update()
             except Exception:
@@ -8630,8 +8636,12 @@ def main(page: ft.Page):
             # ensure_verdicts finishes the pass synchronously.
             state["_boot_pricing"] = False
             status.value = (f"Pricing the last pull failed on "
-                            f"this device: {type(e).__name__}: {e}")
+                            f"this device: {type(e).__name__}: {e}"
+                            f" — tap Pull to try again.")
             try:
+                # BUILD 62: same no-strand rule as the pull /
+                # price workers — re-render what we have.
+                render_cards()
                 with _UPDATE_LOCK:
                     page.update()
             except Exception:
@@ -8796,6 +8806,10 @@ def main(page: ft.Page):
             status.value = (f"Pricing failed on this device: "
                             f"{type(e).__name__}: {e}")
             try:
+                # BUILD 62: on_price swapped the board to
+                # skeletons before this worker ran — restore
+                # the last good render on failure.
+                render_cards()
                 with _UPDATE_LOCK:
                     page.update()
             except Exception:
@@ -9342,7 +9356,7 @@ def main(page: ft.Page):
                         "the slip stamps UNPRICED below for "
                         "exactly that reason.",
                         size=11, color=WARN, height=1.35))
-            else:
+            if not legs:
                 parlay_view.controls.append(empty_inline(
                     ft.Icons.RECEIPT_LONG, "No legs yet",
                     "Add priced legs from the last pull and the "
