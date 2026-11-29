@@ -182,12 +182,12 @@ def main():
     import betmodel5 as b5
 
     # ---------- identity ----------
-    # build 61 re-pin (was 13.5.0 / build 60): the build-61
+    # build 62 re-pin (was 13.6.0 / build 61): the build-62
     # release unification intentionally moved the release
-    # identity to 13.6.0 / build 61 — the checks still pin
+    # identity to 13.7.0 / build 62 — the checks still pin
     # the EXACT strings, only the pinned values moved.
-    check("APP_VERSION is 13.6.0", app.APP_VERSION == "13.6.0")
-    check("BUILD_NUMBER is 61", app.BUILD_NUMBER == 61)
+    check("APP_VERSION is 13.7.0", app.APP_VERSION == "13.7.0")
+    check("BUILD_NUMBER is 62", app.BUILD_NUMBER == 62)
     check("DISPLAY_NAME is Scare Bets",
           app.DISPLAY_NAME == "Scare Bets")
     check("PUBLIC_NAME is Scare_Bets",
@@ -1715,14 +1715,14 @@ def main():
     _wf = open(os.path.join(
         HERE, ".github", "workflows", "build-apk.yml")).read()
     _req = open(os.path.join(HERE, "requirements.txt")).read()
-    # build 61 re-pin (was v13.5): the release line and the
-    # workflow build args moved to 13.6.0 / build 61 with
-    # the build-61 unification — same exact-match substance.
-    check("v13.6 version unified: README release line",
-          "13.6.0 (build 61)" in _readme)
-    check("v13.6 version unified: workflow build args",
-          '--build-version "13.6.0"' in _wf
-          and '--build-number "61"' in _wf)
+    # build 62 re-pin (was v13.6): the release line and the
+    # workflow build args moved to 13.7.0 / build 62 with
+    # the build-62 unification — same exact-match substance.
+    check("v13.7 version unified: README release line",
+          "13.7.0 (build 62)" in _readme)
+    check("v13.7 version unified: workflow build args",
+          '--build-version "13.7.0"' in _wf
+          and '--build-number "62"' in _wf)
 
     # ---------- 13.4.1: the timezone fix ----------
     # The packaged Android Python ships no system timezone

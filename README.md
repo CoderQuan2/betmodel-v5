@@ -3,8 +3,12 @@
 **Public name: Scare_Bets (display: Scare Bets). Internal id:
 Bet_Finder — unchanged in the Xii rename and again in the
 Scare Bets rename (2026-11-01), so on-device data carries
-over. App release: 13.6.0 (build 61) — the app now grades
-itself and shows its work: a boot report measured on the
+over. App release: 13.7.0 (build 62) — error fixes,
+rendering that fits every phone width (cards scale to the
+viewport, the wide two-pane layout only takes space on wide
+screens), and a gated animation system with an Animations
+switch in More ride on the build 61 foundation: the app
+grades itself and shows its work: a boot report measured on the
 device itself, player history feeding player props, lean
 weights that tune themselves within sealed bounds from
 settled results (and return to the build 60 weights on the
