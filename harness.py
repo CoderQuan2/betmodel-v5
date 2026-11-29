@@ -75,6 +75,11 @@ class FakePage:
         self.scroll = None
         self.updates = 0
         self.task_errors = []
+        self.scroll_calls = []
+
+    def scroll_to(self, offset=None, duration=None, **kwargs):
+        self.scroll_calls.append(
+            {"offset": offset, "duration": duration})
 
     def add(self, *controls):
         self.controls.extend(controls)
@@ -5603,6 +5608,143 @@ print("KEYS", history_store.DETROIT.key,
     page62.width = 390
     page62.on_resized(None)
 
+    # ---------- build 62 gate (animations + QoL) ----------
+    # Toggle round-trip through the JSON store (temp storage).
+    app.set_animations_enabled(False)
+    _off62 = (app._ANIM["enabled"] is False
+              and app.load_animations_enabled() is False)
+    app.set_animations_enabled(True)
+    check("build 62 animations toggle: set/get round-trips "
+          "through the persisted JSON store (off persists, "
+          "on persists, module flag follows)",
+          _off62 and app._ANIM["enabled"] is True
+          and app.load_animations_enabled() is True)
+
+    # Gates with animations OFF (module-level probes).
+    app.set_animations_enabled(False)
+    _pb62 = app.secondary_button("Probe", lambda e: None)
+    _pb62.on_click(SimpleNamespace())
+    _probe62 = ft.Container()
+    _up62 = page62.updates
+    app._settle_in(page62, _probe62)
+    check("build 62 gates off: pressify leaves the control "
+          "with no animate_scale pulse and no click scale; "
+          "_settle_in leaves a probe's scale/offset untouched "
+          "and ships no update",
+          _pb62.animate_scale is None
+          and getattr(_pb62, "scale", None) in (None, 1.0)
+          and getattr(_probe62, "scale", None) is None
+          and getattr(_probe62, "offset", None) is None
+          and page62.updates == _up62,
+          f"anim={_pb62.animate_scale} scale={_pb62.scale} "
+          f"probe={_probe62.scale}/{_probe62.offset}")
+    app.set_animations_enabled(True)
+    _pb62 = app.secondary_button("Probe", lambda e: None)
+    _probe62 = ft.Container()
+    _up62 = page62.updates
+    app._settle_in(page62, _probe62)
+    check("build 62 gates on: pressify arms the animate_scale "
+          "pulse; _settle_in performs its two-state settle "
+          "(two updates, identity scale/offset at rest)",
+          _pb62.animate_scale is not None
+          and _probe62.animate_scale is not None
+          and float(_probe62.scale.scale) == 1.0
+          and _probe62.offset.x == 0 and _probe62.offset.y == 0
+          and page62.updates == _up62 + 2,
+          f"updates={page62.updates - _up62}")
+
+    # _switcher gate: a fresh boot with animations persisted
+    # OFF builds every AnimatedSwitcher at duration 0.
+    app.set_animations_enabled(False)
+    page63 = FakePage()
+    _dh_root63 = app.deep_history_root
+    app.deep_history_root = lambda: tempfile.mkdtemp(
+        prefix="betfi62-empty-deep-")
+    try:
+        app.main(page63)
+    finally:
+        app.deep_history_root = _dh_root63
+    _sws63 = [c for c in walk(page63.controls[1])
+              if type(c).__name__ == "AnimatedSwitcher"]
+    check("build 62 switcher gate: with animations off, a "
+          "fresh boot's AnimatedSwitchers all carry duration 0",
+          bool(_sws63) and all(c.duration == 0 for c in _sws63),
+          f"durs={[c.duration for c in _sws63]}")
+    app.set_animations_enabled(True)
+
+    # Scroll reset: show() only on a real destination change;
+    # on_sport_view always resets as part of the handler.
+    page62.navigation_bar.on_change(SimpleNamespace(
+        control=SimpleNamespace(selected_index=0)))
+    _n62 = len(page62.scroll_calls)
+    page62.navigation_bar.on_change(SimpleNamespace(
+        control=SimpleNamespace(selected_index=0)))
+    _same62 = len(page62.scroll_calls) == _n62
+    page62.navigation_bar.on_change(SimpleNamespace(
+        control=SimpleNamespace(selected_index=1)))
+    _diff62 = (len(page62.scroll_calls) == _n62 + 1
+               and page62.scroll_calls[-1]["offset"] == 0)
+    _bseg63 = next(c for c in walk(page62.controls[1].content)
+                   if type(c).__name__ == "SegmentedButton")
+    page62.navigation_bar.on_change(SimpleNamespace(
+        control=SimpleNamespace(selected_index=0)))
+    _sv62 = next(
+        (c for c in walk(page62.controls[1].content)
+         if type(c).__name__ == "Dropdown"
+         and (c.options or [])
+         and c.options[0].key == "all"
+         and any(o.key == "nfl" for o in c.options)), None)
+    _n62 = len(page62.scroll_calls)
+    if _sv62 is not None:
+        _sv62.on_select(SimpleNamespace(
+            control=SimpleNamespace(value="nfl")))
+    check("build 62 scroll reset: show() to the SAME "
+          "destination records no scroll_to, to a DIFFERENT "
+          "destination records one at offset 0, and "
+          "on_sport_view records one as part of the handler",
+          _same62 and _diff62 and _sv62 is not None
+          and len(page62.scroll_calls) == _n62 + 1
+          and page62.scroll_calls[-1]["offset"] == 0,
+          f"same={_same62} diff={_diff62} sv={_sv62 is not None} "
+          f"calls={page62.scroll_calls[-3:]}")
+    if _sv62 is not None:
+        _sv62.on_select(SimpleNamespace(
+            control=SimpleNamespace(value="all")))
+
+    # Touch targets, structural.
+    _chip62 = next(c for c in walk(app.name_chip("Probe Name"))
+                   if type(c).__name__ == "IconButton")
+    _legbtn62 = [c for c in walk(_pv62)
+                 if type(c).__name__ == "IconButton"
+                 and getattr(c, "tooltip", None) == "Remove leg"]
+    _tert62 = app.tertiary_button("Probe", lambda e: None)
+    check("build 62 touch targets: name-chip copy button is "
+          "44x44 (icon still 13), the parlay leg-remove button "
+          "is 44x44, and tertiary buttons are 44 tall",
+          _chip62.width == 44 and _chip62.height == 44
+          and _chip62.icon_size == 13
+          and bool(_legbtn62) and all(
+              b.width == 44 and b.height == 44 for b in _legbtn62)
+          and _tert62.height == 44,
+          f"chip={_chip62.width}x{_chip62.height} "
+          f"legs={[(b.width, b.height) for b in _legbtn62]} "
+          f"tert={_tert62.height}")
+
+    # Source pins for the two structural QoL fixes whose
+    # surfaces need a live worker / empty slate to exercise.
+    _spw62 = _src[_src.index("def _sport_pull_worker"):
+                  _src.index("def _auto_pull_loop")]
+    _exc62 = _spw62[_spw62.index("pull failed on this"):]
+    _rs62 = _src[_src.index("def render_solver"):
+                 _src.index("def _sub_header")]
+    check("build 62 scoped-pull failure + solver guard: the "
+          "scoped worker's except re-renders the board (no "
+          "stranded skeletons), and render_solver carries the "
+          "no-pull empty_full guard before its first block",
+          "render_cards()" in _exc62
+          and "empty_full(" in _rs62
+          and _rs62.index("empty_full(")
+          < _rs62.index("_solver_block("))
 
     failed = [r for r in RESULTS if not r[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks "

@@ -250,6 +250,36 @@ def set_sound_enabled(on: bool) -> None:
         pass
 
 
+_ANIM = {"enabled": True}
+
+
+def _animations_settings_path() -> str:
+    return os.path.join(storage_dir(), f"{INTERNAL_ID}-animations.json")
+
+
+def load_animations_enabled() -> bool:
+    """The persisted animations toggle; default ON (a missing
+    or unreadable settings file is the default, never an
+    error). Mirrors load_sound_enabled exactly."""
+    try:
+        with open(_animations_settings_path()) as f:
+            return bool(json.load(f).get("enabled", True))
+    except Exception:
+        return True
+
+
+def set_animations_enabled(on: bool) -> None:
+    """Flip the animations toggle in memory and persist it
+    (same on-device JSON pattern as the sound toggle).
+    Failures stay silent."""
+    _ANIM["enabled"] = bool(on)
+    try:
+        with open(_animations_settings_path(), "w") as f:
+            json.dump({"enabled": bool(on)}, f)
+    except Exception:
+        pass
+
+
 def _chosen_sport_path() -> str:
     return os.path.join(storage_dir(),
                         f"{INTERNAL_ID}-sport.json")
@@ -372,31 +402,33 @@ def pressify(btn, sound=None, haptic=True):
             play_sound(sound)
         if haptic:
             tap_haptic()
-        try:
-            btn.scale = 0.97
-            btn.update()
-        except Exception:
-            pass
-
-        def _restore():
+        if _ANIM.get("enabled", True):
             try:
-                btn.scale = 1.0
+                btn.scale = 0.97
                 btn.update()
             except Exception:
                 pass
-        try:
-            threading.Timer(0.11, _restore).start()
-        except Exception:
-            _restore()
+
+            def _restore():
+                try:
+                    btn.scale = 1.0
+                    btn.update()
+                except Exception:
+                    pass
+            try:
+                threading.Timer(0.11, _restore).start()
+            except Exception:
+                _restore()
         if inner is not None:
             inner(e)
 
     btn.on_click = _click
-    try:
-        btn.animate_scale = ft.Animation(
-            110, ft.AnimationCurve.EASE_OUT_BACK)
-    except Exception:
-        pass
+    if _ANIM.get("enabled", True):
+        try:
+            btn.animate_scale = ft.Animation(
+                110, ft.AnimationCurve.EASE_OUT_BACK)
+        except Exception:
+            pass
     return btn
 
 # ------------------------------------------------------------------
@@ -571,7 +603,7 @@ def primary_button(text, on_click, icon=None):
 
 
 def secondary_button(text, on_click, icon=None):
-    return ft.Button(
+    return pressify(ft.Button(
         text, icon=icon, on_click=on_click,
         height=BTN_SECONDARY_HEIGHT,
         style=ft.ButtonStyle(
@@ -582,12 +614,13 @@ def secondary_button(text, on_click, icon=None):
                                     size=14),
             shape=ft.RoundedRectangleBorder(radius=14),
             padding=ft.Padding(left=18, right=18, top=12,
-                               bottom=12)))
+                               bottom=12))),
+        sound=None)
 
 
 def tertiary_button(text, on_click):
     return ft.TextButton(
-        text, on_click=on_click,
+        text, on_click=on_click, height=44,
         style=ft.ButtonStyle(
             color=ICE,
             text_style=ft.TextStyle(weight=ft.FontWeight.W_600,
@@ -800,6 +833,8 @@ def ice_pulse_loop(key):
 
 
 def start_pulse(key):
+    if not _ANIM.get("enabled", True):
+        return
     if key in _PULSE_STOPS and not _PULSE_STOPS[key].is_set():
         return
     _PULSE_STOPS[key] = threading.Event()
@@ -4337,7 +4372,7 @@ def name_chip(name: str) -> ft.Row:
                     weight=ft.FontWeight.BOLD),
             ft.IconButton(
                 icon=ft.Icons.CONTENT_COPY, icon_size=13,
-                icon_color=ACCENT, width=30, height=30,
+                icon_color=ACCENT, width=44, height=44,
                 tooltip=f"Copy the name '{name}'",
                 on_click=lambda e, n=name: _copy_name(e, n))])
 
@@ -4641,6 +4676,8 @@ def _settle_in(page, ctrl, scale_from=0.99, dur=220,
     simply AT its identity state. This helper never touches
     a control's opacity and never starts a thread or timer:
     content visibility never depends on it."""
+    if not _ANIM.get("enabled", True):
+        return
     with _UPDATE_LOCK:
         try:
             ctrl.animate_scale = ft.Animation(
@@ -6097,7 +6134,8 @@ def _tap_chips(items, on_tap):
         return []
     return [ft.Row(spacing=6, wrap=True, controls=[
         ft.TextButton(
-            it["chip"], style=ft.ButtonStyle(color=ACCENT),
+            it["chip"], height=44,
+            style=ft.ButtonStyle(color=ACCENT),
             on_click=lambda e, d=it["detail"]: on_tap(d))
         for it in items])]
 
@@ -6757,7 +6795,7 @@ def build_viewer_sheet(title, stamp, zoom, body, on_zoom=None,
                            ft.Text(stamp, size=11, color=FAINT),
                            ft.IconButton(
                                ft.Icons.CLOSE,
-                               icon_color=DIM,
+                               icon_color=DIM, width=44, height=44,
                                tooltip="Close the viewer",
                                on_click=on_close)])]
     if on_zoom is not None:
@@ -7175,6 +7213,7 @@ def main(page: ft.Page):
     # v12.1 feel layer: sound + haptic services register first,
     # so every handler below can fire them from the first tap.
     register_sounds(page)
+    _ANIM["enabled"] = load_animations_enabled()
 
     # BUILD 60: the slate starts as None — the last-pull
     # snapshot is parsed by the boot worker, past first
@@ -7326,8 +7365,10 @@ def main(page: ft.Page):
     def _switcher(content):
         # v12.1 weighted switch: 260 ms ease-in-out-cubic both
         # ways — a view change you can feel arrive, not a cut.
+        # BUILD 62: animations off -> duration 0 (a plain cut).
         return ft.AnimatedSwitcher(
-            content=content, duration=260,
+            content=content,
+            duration=260 if _ANIM.get("enabled", True) else 0,
             transition=ft.AnimatedSwitcherTransition.FADE,
             switch_in_curve=ft.AnimationCurve.EASE_IN_OUT_CUBIC,
             switch_out_curve=ft.AnimationCurve.EASE_IN_OUT_CUBIC)
@@ -7384,6 +7425,7 @@ def main(page: ft.Page):
             else:
                 render_solver()
             render_protected()
+            _settle_in(page, slip_switcher.content)
             page.update()
 
     def on_slip_seg(e):
@@ -7588,11 +7630,19 @@ def main(page: ft.Page):
     def on_sport_view(e):
         state["sport_view"] = e.control.value or "all"
         state["card_limit"] = CARD_PAGE
+        try:
+            page.scroll_to(offset=0, duration=0)
+        except Exception:
+            pass
         render_cards()
 
     def on_show(e):
         state["show"] = e.control.value or state["show"]
         state["card_limit"] = CARD_PAGE
+        try:
+            page.scroll_to(offset=0, duration=0)
+        except Exception:
+            pass
         render_cards()
 
     sport_view_dd = ft.Dropdown(
@@ -7812,6 +7862,10 @@ def main(page: ft.Page):
     def on_sort(e):
         state["sort"] = e.control.value or "verdict"
         state["card_limit"] = CARD_PAGE
+        try:
+            page.scroll_to(offset=0, duration=0)
+        except Exception:
+            pass
         render_cards()
 
     def on_search(e):
@@ -7933,6 +7987,18 @@ def main(page: ft.Page):
             _pend = state.pop("pending_expand", None)
             if _pend is not None:
                 _CARD_DETAILS_OPEN.add(_pend)
+            # BUILD 62: depth-expand settle snapshot — the
+            # previously-rendered expanded set lives in state;
+            # exactly one NEW key this render earns one settle
+            # (in practice only a tap expands a card).
+            _prev_open = state.get("prev_details_open")
+            _cur_open = set(_CARD_DETAILS_OPEN)
+            state["prev_details_open"] = _cur_open
+            _new_open = (_cur_open - _prev_open) \
+                if _prev_open is not None else set()
+            _settle_key = next(iter(_new_open)) \
+                if len(_new_open) == 1 else None
+            _settle_card = None
             _sync_sport_view_dd()
             if not rec:
                 def _reset_empty():
@@ -8124,6 +8190,9 @@ def main(page: ft.Page):
                     on_toggle=render_cards,
                     bankroll=_parse_bankroll(
                         state.get("bankroll")))
+                if _settle_key is not None \
+                        and _card_key(mkt) == _settle_key:
+                    _settle_card = _card
                 _chip = bet_now_chip_for(mkt, verdict)
                 if _chip is not None:
                     ordered.append(_chip)
@@ -8136,9 +8205,9 @@ def main(page: ft.Page):
                     "Widen the Show or Board shows dropdown "
                     "— the pull itself is unchanged."))
             elif len(shown) > limit:
-                ordered.append(ft.Button(
+                ordered.append(secondary_button(
                     f"Show more ({len(shown) - limit} more)",
-                    on_click=on_show_more))
+                    on_show_more))
                 ordered.append(ft.Text(
                     "Paging is display only — every market "
                     "was priced by the same pricing pass.",
@@ -8170,6 +8239,11 @@ def main(page: ft.Page):
 
             def _finish():
                 cards_receipt.value = _receipt_text
+                if _settle_card is not None:
+                    try:
+                        _settle_in(page, _settle_card)
+                    except Exception:
+                        pass
                 # BUILD 61 (§8f): wide layout — the first
                 # expanded card's depth fills the right pane.
                 try:
@@ -8569,6 +8643,11 @@ def main(page: ft.Page):
             status.value = (f"{label} pull failed on this "
                             f"device: {type(e).__name__}: {e}")
             try:
+                # BUILD 62: on_pull_sport swapped the board to
+                # skeletons before this worker ran — same
+                # no-strand rule as the other workers: restore
+                # the last good render on failure.
+                render_cards()
                 with _UPDATE_LOCK:
                     page.update()
             except Exception:
@@ -8645,6 +8724,13 @@ def main(page: ft.Page):
                 if state["view"] == "board":
                     show_board_segment(state["board_seg"])
                 refresh_stamp()
+                # BUILD 62: the first chunk is PAINTED — the
+                # board settles in once, after paint, never
+                # before it; the guard keeps chunk-completion
+                # and final renders from repeating it.
+                if not state.get("_boot_cards_settled"):
+                    state["_boot_cards_settled"] = True
+                    _settle_in(page, cards_list)
                 while session["next"] < len(session["markets"]):
                     _price_session_slice(session, PRICING_CHUNK)
                     state["verdicts"] = verdicts_with_intervals(
@@ -8660,6 +8746,9 @@ def main(page: ft.Page):
                         f"{len(session['markets'])} priced")
                 state["pricing_complete"] = True
                 state["_boot_pricing"] = False
+                if not state.get("_boot_count_settled"):
+                    state["_boot_count_settled"] = True
+                    _settle_in(page, cards_count)
                 state["verdicts"] = verdicts_with_intervals(
                     session["verdicts"], session["intervals"])
                 state["golden_count"] = _golden_count()
@@ -8895,12 +8984,12 @@ def main(page: ft.Page):
                     "market is UNVERIFIED, never assumed."))
                 page.update()
                 return
+            _parse_btn = secondary_button("Parse", on_parse)
+            _parse_btn.width = float("inf")
             parse_view.controls.append(ft.Container(
                 bgcolor=CARD_BG, border_radius=10, padding=12,
                 content=ft.Column(spacing=8, controls=[
-                    parse_field,
-                    ft.Button("Parse", on_click=on_parse,
-                              width=float("inf"))])))
+                    parse_field, _parse_btn])))
             if not parse_result.controls:
                 parse_result.controls = [ft.Text(
                     "Nothing parsed yet. Paste a bet — teams, market, "
@@ -9359,6 +9448,7 @@ def main(page: ft.Page):
             options = priced_options()
             state["priced_options"] = options
             legs = state["parlay_legs"]
+            _leg_rows = []
             if legs:
                 for i, (mkt, verdict) in enumerate(legs):
                     _nm = bet_name(mkt, verdict)
@@ -9368,7 +9458,7 @@ def main(page: ft.Page):
                             f"{verdict['p'] * 100:.1f}% · edge "
                             f"{edge:+.1f} pts" if edge is not None
                             else f"{int(mkt['price']):+d}")
-                    parlay_view.controls.append(ft.Container(
+                    _leg_row = ft.Container(
                         bgcolor=RAISED, border_radius=8, padding=8,
                         content=ft.Row(
                             spacing=8, alignment=
@@ -9393,11 +9483,13 @@ def main(page: ft.Page):
                                                       .ELLIPSIS)]),
                                 ft.IconButton(
                                     icon=ft.Icons.CLOSE, icon_size=16,
-                                    icon_color=FAINT, width=40,
-                                    height=40,
+                                    icon_color=FAINT, width=44,
+                                    height=44,
                                     tooltip="Remove leg",
                                     on_click=lambda _e, i=i:
-                                    on_remove_leg(i))])))
+                                    on_remove_leg(i))]))
+                    _leg_rows.append(_leg_row)
+                    parlay_view.controls.append(_leg_row)
             # BUILD 61 (§8e): same-game correlation warning —
             # two legs sharing a game are not independent,
             # whatever the combined math assumes.
@@ -9484,6 +9576,11 @@ def main(page: ft.Page):
                     "Copy whole slip",
                     on_click=lambda e, t=_whole:
                     _copy_label(e, t)))
+            # BUILD 62: a just-added leg settles in once.
+            _new_leg = state.pop("new_leg_index", None)
+            if _new_leg is not None \
+                    and 0 <= _new_leg < len(_leg_rows):
+                _settle_in(page, _leg_rows[_new_leg])
             page.update()
 
     def _combined_block(legs):
@@ -9618,6 +9715,7 @@ def main(page: ft.Page):
         parlay_msg.value = ""
         _slip_push_undo()
         state["parlay_legs"].append((mkt, verdict))
+        state["new_leg_index"] = len(state["parlay_legs"]) - 1
         render_parlay()
 
     def on_remove_leg(i):
@@ -9774,6 +9872,16 @@ def main(page: ft.Page):
 
     def render_solver():
         with _UPDATE_LOCK:
+            if not state["slate"]:
+                solver_view.controls = [
+                    screen_title("Solver",
+                                 "The arithmetic, in the open."),
+                    empty_full(
+                        ft.Icons.CLOUD_OFF, "No pull yet",
+                        "Tap Pull — until a live pull lands, every "
+                        "market is UNVERIFIED, never assumed.")]
+                page.update()
+                return
             solver_view.controls = [
                 screen_title("Solver",
                              "The arithmetic, in the open."),
@@ -9805,6 +9913,7 @@ def main(page: ft.Page):
     def _sub_header(title, subtitle=""):
         return ft.Row(spacing=8, controls=[
             ft.IconButton(icon=ft.Icons.ARROW_BACK, icon_color=ACCENT,
+                          width=44, height=44,
                           tooltip="Back",
                           on_click=lambda _e: show("more")),
             screen_title(title, subtitle)])
@@ -9831,6 +9940,16 @@ def main(page: ft.Page):
             controls.append(ft.Text(
                 "Three quiet sounds, volume-capped, off means off — "
                 "the setting is saved on this device.",
+                size=10, color=FAINT, height=1.3))
+            controls.append(_switch(
+                "Animations — settles, pulses, view switches",
+                bool(_ANIM.get("enabled", True)),
+                lambda e: set_animations_enabled(
+                    bool(e.control.value))))
+            controls.append(ft.Text(
+                "Entrance settles, glow pulses and switch fades, "
+                "off means off — content never waits on motion, "
+                "and the setting is saved on this device.",
                 size=10, color=FAINT, height=1.3))
             controls.append(ft.Divider(color=BORDER))
             for icon, title, sub, target in tiles:
@@ -10806,6 +10925,14 @@ def main(page: ft.Page):
                 "Overnight grading, your followed teams, and "
                 "today's strongest edges — read-only.")]
             rep = data.get("report") or {}
+            if not (state["slate"] or {}).get("markets") \
+                    and not (rep.get("summaries") or {}) \
+                    and not (data.get("followed_games") or []):
+                ctrls.append(empty_inline(
+                    ft.Icons.WB_SUNNY, "Nothing in the brief yet",
+                    "No pull, no graded ledger and no followed "
+                    "teams yet — pull a slate and follow a side "
+                    "and the brief fills in."))
             ctrls.append(ft.Text(
                 f"Date: {data.get('date')}", size=12, color=DIM))
             if rep.get("gate") == "UNBUILT-DATA":
@@ -10922,6 +11049,7 @@ def main(page: ft.Page):
                 return
             _slip_push_undo()
             state["parlay_legs"].append((mkt, verdict))
+            state["new_leg_index"] = len(state["parlay_legs"]) - 1
             refresh_slip_badge()
             show(state["view"])
 
@@ -11291,10 +11419,8 @@ def main(page: ft.Page):
         return "—" if v is None else f"{v:+.{digits}f}%"
 
     def _stocks_empty(col, title, line):
-        col.controls = [
-            ft.Text(title, size=13, color=INK,
-                    weight=ft.FontWeight.BOLD),
-            ft.Text(line, size=12, color=DIM, height=1.35)]
+        col.controls = [empty_full(ft.Icons.SHOW_CHART,
+                                   title, line)]
 
     # ---------------- stocks pull ----------------
 
@@ -12312,12 +12438,21 @@ def main(page: ft.Page):
              "registry": render_panel_registry,
              "web": render_panel_web}[seg](
                 _PANEL_COLS[seg])
+            _settle_in(page, panel_switcher.content)
             page.update()
 
     # ---------------- navigation ----------------
 
     def show(name: str):
         with _UPDATE_LOCK:
+            # BUILD 62: scroll resets only on a REAL destination
+            # change — re-showing the current view (e.g. a card's
+            # Add-to-slip re-render) must not yank the scroll.
+            if state.get("view") != name:
+                try:
+                    page.scroll_to(offset=0, duration=0)
+                except Exception:
+                    pass
             state["view"] = name
             view_switcher.content = views[name]
             # v12.1: the back-to-top button belongs to the Board
@@ -12579,8 +12714,10 @@ def main(page: ft.Page):
 
     def _scroll_top():
         try:
-            page.scroll_to(offset=0, duration=400,
-                           curve=ft.AnimationCurve.EASE_OUT_CUBIC)
+            page.scroll_to(
+                offset=0,
+                duration=400 if _ANIM.get("enabled", True) else 0,
+                curve=ft.AnimationCurve.EASE_OUT_CUBIC)
         except Exception:
             pass
 
@@ -12644,7 +12781,8 @@ def main(page: ft.Page):
                     ctrl.update()
                 except Exception:
                     pass
-        page.run_thread(_fade_out)
+        if _ANIM.get("enabled", True):
+            page.run_thread(_fade_out)
         # v12.4.1 hardening: removal is scheduled on a plain
         # Timer, NOT nested inside the fade — if the fade's
         # run_thread ever fails to land on device, the splash
